@@ -497,3 +497,91 @@ Private Sub EnsureReady()
     If m_DaoDb Is Nothing Then Set m_DaoDb = CurrentDb
 End Sub
 
+' Populates a staging table for Access Reports, optionally inside a sidecar temp .accdb linked
+' into CurrentDb so the front-end .accdb experiences zero bloat from report snapshots.
+Public Function PrepareReportStagingTable( _
+    ByVal strSqliteSql As String, _
+    ByVal strStagingTableName As String, _
+    Optional ByVal varParamList As Variant, _
+    Optional ByVal blnUseSidecarTempDb As Boolean = True, _
+    Optional ByVal strSidecarDbPath As String = vbNullString) As Long
+
+    Dim strSidecar As String
+    Dim dbSidecar As DAO.Database
+    Dim objSidecarBridge As clsSQLiteAccessBridge
+    Dim tdfLink As DAO.TableDef
+    Dim lngRows As Long
+
+    EnsureReady
+    If Len(Trim$(strStagingTableName)) = 0 Then
+        RaiseSQLiteError sqErrInvalidArgument, "clsSQLiteAccessBridge.PrepareReportStagingTable", _
+            "Staging table name is required."
+    End If
+
+    If Not blnUseSidecarTempDb Then
+        PrepareReportStagingTable = ImportSQLiteToAccess(strSqliteSql, strStagingTableName, True, varParamList)
+        Exit Function
+    End If
+
+    strSidecar = Trim$(strSidecarDbPath)
+    If Len(strSidecar) = 0 Then
+        strSidecar = Environ$("TEMP") & "\AccessSQLite_ReportCache.accdb"
+    End If
+
+    If Len(Dir$(strSidecar)) = 0 Then
+        Set dbSidecar = DBEngine.CreateDatabase(strSidecar, dbLangGeneral)
+    Else
+        Set dbSidecar = DBEngine.OpenDatabase(strSidecar)
+    End If
+
+    On Error GoTo SidecarFail
+    Set objSidecarBridge = m_Conn.NewAccessBridge(dbSidecar)
+    lngRows = objSidecarBridge.ImportSQLiteToAccess(strSqliteSql, strStagingTableName, True, varParamList)
+    dbSidecar.Close
+    Set dbSidecar = Nothing
+
+    ' Replace or create linked TableDef in m_DaoDb pointing to the sidecar cache table
+    If AccessTableExists(strStagingTableName) Then
+        m_DaoDb.TableDefs.Delete strStagingTableName
+        m_DaoDb.TableDefs.Refresh
+    End If
+
+    Set tdfLink = m_DaoDb.CreateTableDef(strStagingTableName)
+    tdfLink.Connect = ";DATABASE=" & strSidecar
+    tdfLink.SourceTableName = strStagingTableName
+    m_DaoDb.TableDefs.Append tdfLink
+    m_DaoDb.TableDefs.Refresh
+
+    PrepareReportStagingTable = lngRows
+    Exit Function
+
+SidecarFail:
+    Dim lngErrNum As Long
+    Dim strErrSrc As String
+    Dim strErrDesc As String
+    lngErrNum = Err.Number
+    strErrSrc = Err.Source
+    strErrDesc = Err.Description
+    On Error Resume Next
+    If Not dbSidecar Is Nothing Then dbSidecar.Close
+    On Error GoTo 0
+    Err.Raise lngErrNum, strErrSrc, strErrDesc
+End Function
+
+' Prepares SQLite data in a sidecar (or local) staging table and opens an Access Report.
+' Default lngView = 2 (acViewPreview). Returns the number of staged rows.
+Public Function OpenReportFromSQLite( _
+    ByVal strReportName As String, _
+    ByVal strSqliteSql As String, _
+    ByVal strStagingTableName As String, _
+    Optional ByVal lngView As Long = 2, _
+    Optional ByVal varParamList As Variant, _
+    Optional ByVal blnUseSidecarTempDb As Boolean = True, _
+    Optional ByVal strWhereCondition As String = vbNullString) As Long
+
+    Dim lngRows As Long
+    lngRows = PrepareReportStagingTable(strSqliteSql, strStagingTableName, varParamList, blnUseSidecarTempDb)
+    DoCmd.OpenReport strReportName, lngView, , strWhereCondition
+    OpenReportFromSQLite = lngRows
+End Function
+

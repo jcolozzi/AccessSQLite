@@ -65,17 +65,11 @@ Public Function InitSpaOnHwnd( _
     uFolder = userDataFolder
     If Len(uFolder) = 0 Then uFolder = GetDefaultUserDataFolder()
 
-    Set m_env = New Wv2Environment
-    m_env.Init uFolder
-
-    Dim t0 As Single
-    t0 = Timer
-    Do While Not m_env.IsReady And Not m_env.IsFailed
-        DoEvents
-        If Timer - t0 > 15 Then Exit Function
-    Loop
+    Set m_env = GetSharedWv2Environment(uFolder)
+    If m_env Is Nothing Then Exit Function
     If Not m_env.IsReady Then Exit Function
 
+    Dim t0 As Single
     Set m_pane = New Wv2Pane
     m_pane.Init m_env, m_hostHwnd
 

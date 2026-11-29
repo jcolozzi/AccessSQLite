@@ -47,6 +47,58 @@ Public Declare PtrSafe Function ShowWindow Lib "user32" ( _
     ByVal nCmdShow As Long) As Long
 
 Private m_hostRegistry As Collection
+Private m_sharedEnvCache As Collection
+
+' ============================================================================
+' Shared Singleton Wv2Environment Cache (Fast Multi-Window Startup & Lower RAM)
+' ============================================================================
+
+Public Function GetSharedWv2Environment(ByVal userDataFolder As String) As Wv2Environment
+    Dim strKey As String
+    Dim env As Wv2Environment
+    Dim t0 As Single
+
+    If Len(Trim$(userDataFolder)) = 0 Then userDataFolder = GetDefaultUserDataFolder()
+    strKey = "E:" & LCase$(Trim$(userDataFolder))
+
+    If Not (m_sharedEnvCache Is Nothing) Then
+        On Error Resume Next
+        Set env = m_sharedEnvCache(strKey)
+        On Error GoTo 0
+        If Not (env Is Nothing) Then
+            If env.IsReady And env.EnvironmentPtr <> 0 And Not env.IsFailed Then
+                Set GetSharedWv2Environment = env
+                Exit Function
+            Else
+                On Error Resume Next
+                m_sharedEnvCache.Remove strKey
+                On Error GoTo 0
+                Set env = Nothing
+            End If
+        End If
+    End If
+
+    Set env = New Wv2Environment
+    env.Init userDataFolder
+
+    t0 = Timer
+    Do While Not env.IsReady And Not env.IsFailed
+        DoEvents
+        If Timer - t0 > 15 Then Exit Function
+    Loop
+    If Not env.IsReady Or env.EnvironmentPtr = 0 Then Exit Function
+
+    If m_sharedEnvCache Is Nothing Then Set m_sharedEnvCache = New Collection
+    On Error Resume Next
+    m_sharedEnvCache.Remove strKey
+    On Error GoTo 0
+    m_sharedEnvCache.Add env, strKey
+    Set GetSharedWv2Environment = env
+End Function
+
+Public Sub ReleaseSharedWv2Environments()
+    Set m_sharedEnvCache = Nothing
+End Sub
 
 ' ============================================================================
 ' Persistent clsWv2Host Registry (Survives Subform OFormChild Reload on Grow)

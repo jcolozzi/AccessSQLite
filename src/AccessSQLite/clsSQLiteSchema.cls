@@ -325,3 +325,188 @@ Private Sub EnsureConn()
     End If
 End Sub
 
+' Compares a clsSQLiteTableMap against live SQLite PRAGMA table_xinfo / index_list metadata.
+' Returns a Dictionary: { tableExists, missingColumns, extraColumns, typeMismatches, missingIndexes, requiresRebuild, sqlStatements }.
+Public Function DiffTableMap(ByVal objMap As clsSQLiteTableMap) As Scripting.Dictionary
+    Dim dictDiff As Scripting.Dictionary
+    Dim colMissingCols As New Collection
+    Dim colExtraCols As New Collection
+    Dim colTypeMismatch As New Collection
+    Dim colMissingIdxs As New Collection
+    Dim colSqlStmts As New Collection
+    Dim colInfo As Collection
+    Dim dictLiveCols As Scripting.Dictionary
+    Dim dictRow As Scripting.Dictionary
+    Dim objCol As clsSQLiteColumnDef
+    Dim strExpectedType As String
+    Dim strLiveType As String
+    Dim blnRequiresRebuild As Boolean
+    Dim colLiveIdxs As Collection
+    Dim dictLiveIdxSet As Scripting.Dictionary
+    Dim dictIdx As Scripting.Dictionary
+    Dim strAlter As String
+    Dim strDef As String
+    Dim varColName As Variant
+    Dim colIdxSql As Collection
+    Dim varIdxSql As Variant
+
+    EnsureConn
+    If objMap Is Nothing Then
+        RaiseSQLiteError sqErrInvalidArgument, "clsSQLiteSchema.DiffTableMap", "TableMap is required."
+    End If
+
+    Set dictDiff = NewTextDict()
+    If Not m_Conn.TableExists(objMap.TableName) Then
+        dictDiff("tableExists") = False
+        Set dictDiff("missingColumns") = colMissingCols
+        Set dictDiff("extraColumns") = colExtraCols
+        Set dictDiff("typeMismatches") = colTypeMismatch
+        Set dictDiff("missingIndexes") = colMissingIdxs
+        dictDiff("requiresRebuild") = False
+        colSqlStmts.Add BuildCreateTableSql(objMap, True)
+        Set colIdxSql = BuildCreateIndexesSql(objMap)
+        For Each varIdxSql In colIdxSql
+            colSqlStmts.Add CStr(varIdxSql)
+        Next varIdxSql
+        Set dictDiff("sqlStatements") = colSqlStmts
+        Set DiffTableMap = dictDiff
+        Exit Function
+    End If
+
+    dictDiff("tableExists") = True
+    Set colInfo = m_Conn.QueryRows("PRAGMA table_xinfo(" & QuoteSQLiteIdent(objMap.TableName) & ");")
+    Set dictLiveCols = NewTextDict()
+    For Each dictRow In colInfo
+        Set dictLiveCols(CStr(dictRow("name"))) = dictRow
+    Next dictRow
+
+    ' Detect missing columns & type mismatches
+    For Each objCol In objMap.Columns
+        If Not dictLiveCols.Exists(objCol.ColumnName) Then
+            colMissingCols.Add objCol.ColumnName
+            strAlter = "ALTER TABLE " & QuoteSQLiteIdent(objMap.TableName) & _
+                       " ADD COLUMN " & QuoteSQLiteIdent(objCol.ColumnName) & " " & _
+                       objCol.SqliteTypeDeclaration(objMap.UseStrictTable)
+            strDef = objCol.FormatDefaultSqlLiteral()
+            If objCol.IsRequired Then
+                If Len(strDef) = 0 Then strDef = "''"
+                strAlter = strAlter & " NOT NULL DEFAULT " & strDef
+            ElseIf Len(strDef) > 0 Then
+                strAlter = strAlter & " DEFAULT " & strDef
+            End If
+            colSqlStmts.Add strAlter & ";"
+        Else
+            strExpectedType = UCase$(Trim$(objCol.SqliteTypeDeclaration(objMap.UseStrictTable)))
+            strLiveType = UCase$(Trim$(CStr(Nz(dictLiveCols(objCol.ColumnName)("type"), vbNullString))))
+            If StrComp(strExpectedType, strLiveType, vbTextCompare) <> 0 Then
+                colTypeMismatch.Add objCol.ColumnName & " (live=" & strLiveType & ", mapped=" & strExpectedType & ")"
+                blnRequiresRebuild = True
+            End If
+        End If
+    Next objCol
+
+    ' Detect extra live columns not present in objMap
+    For Each varColName In dictLiveCols.Keys
+        If Not objMap.HasColumn(CStr(varColName)) Then
+            colExtraCols.Add CStr(varColName)
+            blnRequiresRebuild = True
+        End If
+    Next varColName
+
+    ' Detect missing indexes
+    Set colLiveIdxs = m_Conn.QueryRows("PRAGMA index_list(" & QuoteSQLiteIdent(objMap.TableName) & ");")
+    Set dictLiveIdxSet = NewTextDict()
+    For Each dictRow In colLiveIdxs
+        dictLiveIdxSet(CStr(dictRow("name"))) = True
+    Next dictRow
+
+    Set colIdxSql = BuildCreateIndexesSql(objMap)
+    Dim lngIdxPos As Long
+    lngIdxPos = 0
+    For Each dictIdx In objMap.Indexes
+        lngIdxPos = lngIdxPos + 1
+        If Not dictLiveIdxSet.Exists(CStr(dictIdx("IndexName"))) Then
+            colMissingIdxs.Add CStr(dictIdx("IndexName"))
+            If lngIdxPos <= colIdxSql.Count Then colSqlStmts.Add CStr(colIdxSql(lngIdxPos))
+        End If
+    Next dictIdx
+
+    If blnRequiresRebuild Then
+        Set colSqlStmts = New Collection
+        colSqlStmts.Add GenerateRebuildTableSql(objMap)
+    End If
+
+    Set dictDiff("missingColumns") = colMissingCols
+    Set dictDiff("extraColumns") = colExtraCols
+    Set dictDiff("typeMismatches") = colTypeMismatch
+    Set dictDiff("missingIndexes") = colMissingIdxs
+    dictDiff("requiresRebuild") = blnRequiresRebuild
+    Set dictDiff("sqlStatements") = colSqlStmts
+    Set DiffTableMap = dictDiff
+End Function
+
+' Generates a safe SQLite 12-step table-rebuild migration script preserving shared columns & indexes.
+Public Function GenerateRebuildTableSql(ByVal objMap As clsSQLiteTableMap) As String
+    Dim strTmpTable As String
+    Dim strOrigTable As String
+    Dim colInfo As Collection
+    Dim dictLive As Scripting.Dictionary
+    Dim dictRow As Scripting.Dictionary
+    Dim objCol As clsSQLiteColumnDef
+    Dim strCreateTmp As String
+    Dim strCopyCols As String
+    Dim colIdxSql As Collection
+    Dim varIdx As Variant
+    Dim strScript As String
+
+    EnsureConn
+    strOrigTable = objMap.TableName
+    strTmpTable = "__rebuild_" & strOrigTable
+
+    Set dictLive = NewTextDict()
+    If m_Conn.TableExists(strOrigTable) Then
+        Set colInfo = m_Conn.QueryRows("PRAGMA table_xinfo(" & QuoteSQLiteIdent(strOrigTable) & ");")
+        For Each dictRow In colInfo
+            dictLive(CStr(dictRow("name"))) = True
+        Next dictRow
+    End If
+
+    strCreateTmp = Replace(BuildCreateTableSql(objMap, False), _
+        "CREATE TABLE " & QuoteSQLiteIdent(strOrigTable), _
+        "CREATE TABLE " & QuoteSQLiteIdent(strTmpTable), 1, 1, vbBinaryCompare)
+
+    For Each objCol In objMap.Columns
+        If dictLive.Exists(objCol.ColumnName) Then
+            If Len(strCopyCols) > 0 Then strCopyCols = strCopyCols & ", "
+            strCopyCols = strCopyCols & QuoteSQLiteIdent(objCol.ColumnName)
+        End If
+    Next objCol
+
+    strScript = "PRAGMA foreign_keys = OFF;" & vbCrLf & _
+                "BEGIN IMMEDIATE TRANSACTION;" & vbCrLf & _
+                "DROP TABLE IF EXISTS " & QuoteSQLiteIdent(strTmpTable) & ";" & vbCrLf & _
+                strCreateTmp & vbCrLf
+
+    If Len(strCopyCols) > 0 And m_Conn.TableExists(strOrigTable) Then
+        strScript = strScript & _
+            "INSERT INTO " & QuoteSQLiteIdent(strTmpTable) & " (" & strCopyCols & ") " & _
+            "SELECT " & strCopyCols & " FROM " & QuoteSQLiteIdent(strOrigTable) & ";" & vbCrLf
+    End If
+
+    strScript = strScript & _
+        "DROP TABLE IF EXISTS " & QuoteSQLiteIdent(strOrigTable) & ";" & vbCrLf & _
+        "ALTER TABLE " & QuoteSQLiteIdent(strTmpTable) & " RENAME TO " & QuoteSQLiteIdent(strOrigTable) & ";" & vbCrLf
+
+    Set colIdxSql = BuildCreateIndexesSql(objMap)
+    For Each varIdx In colIdxSql
+        strScript = strScript & CStr(varIdx) & vbCrLf
+    Next varIdx
+
+    strScript = strScript & _
+        "PRAGMA foreign_key_check;" & vbCrLf & _
+        "COMMIT TRANSACTION;" & vbCrLf & _
+        "PRAGMA foreign_keys = ON;"
+
+    GenerateRebuildTableSql = strScript
+End Function
+

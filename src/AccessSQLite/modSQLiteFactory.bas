@@ -66,6 +66,15 @@ Public Function NewSQLiteUnitOfWork(ByVal objConn As clsSQLiteConnection) As cls
     Set NewSQLiteUnitOfWork = objConn.NewUnitOfWork()
 End Function
 
+Public Function OpenSQLiteRecordset( _
+    ByVal objConn As clsSQLiteConnection, _
+    ByVal strTableOrSql As String, _
+    Optional ByVal varParams As Variant, _
+    Optional ByVal strEditableTableName As String = vbNullString) As clsSQLiteRecordset
+
+    Set OpenSQLiteRecordset = objConn.OpenRecordset(strTableOrSql, varParams, strEditableTableName)
+End Function
+
 Public Function GetSQLiteEngineVersion( _
     Optional ByVal enmDriver As SQLiteDriverKind = sqDriverAuto, _
     Optional ByVal strDllDirectory As String = vbNullString) As String

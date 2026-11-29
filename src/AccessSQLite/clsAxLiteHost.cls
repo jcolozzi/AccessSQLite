@@ -184,12 +184,45 @@ Public Function DispatchEnvelope(ByVal dicEnv As Scripting.Dictionary) As Script
             Set varData = HandleOpenDatabaseDialog(CStr(Nz(dicPayload("mode"), "open")))
 
         Case "axlite.execSql"
+            Dim dicSqlParams As Scripting.Dictionary
+            If dicPayload.Exists("params") And IsObject(dicPayload("params")) Then
+                Set dicSqlParams = dicPayload("params")
+            End If
             Set varData = ExecuteAxLiteSql( _
                 CStr(Nz(dicPayload("sql"), vbNullString)), _
-                CLng(Nz(dicPayload("rowLimit"), 1000)))
+                CLng(Nz(dicPayload("rowLimit"), 1000)), _
+                dicSqlParams)
+
+        Case "axlite.cancelQuery"
+            If Not m_Conn Is Nothing Then m_Conn.InterruptQuery
+            Set varData = New Scripting.Dictionary
+            varData("cancelled") = True
+
+        Case "axlite.applyGridEdits"
+            Set varData = ApplyAxLiteGridEdits(dicPayload)
 
         Case "axlite.explainSql"
             Set varData = ExplainAxLiteSql(CStr(Nz(dicPayload("sql"), vbNullString)))
+
+        Case "axlite.listAccessTables"
+            Set varData = ListAccessDbTables()
+
+        Case "axlite.importAccessTable"
+            Set varData = ImportAccessTableToSqlite(dicPayload)
+
+        Case "axlite.exportToAccessTable"
+            Set varData = ExportSqliteToAccessTable(dicPayload)
+
+        Case "axlite.attachDb"
+            Set varData = HandleAttachDatabase(dicPayload)
+
+        Case "axlite.detachDb"
+            Set varData = HandleDetachDatabase(CStr(Nz(dicPayload("alias"), vbNullString)))
+
+        Case "axlite.openDevTools"
+            OpenDevTools
+            Set varData = New Scripting.Dictionary
+            varData("ok") = True
 
         Case "axlite.listQueries"
             Set varData = New Scripting.Dictionary
@@ -352,7 +385,27 @@ Private Function BuildSchemaPayload() As Scripting.Dictionary
     Set dicSchema("tables") = colTables
     Set dicSchema("views") = colViews
     Set dicSchema("triggers") = colTriggers
+    Set dicSchema("attachedDbs") = ReadAttachedDatabases()
     Set BuildSchemaPayload = dicSchema
+End Function
+
+Private Function ReadAttachedDatabases() As Collection
+    Dim colOut As New Collection
+    Dim colRows As Collection
+    Dim dicRow As Scripting.Dictionary
+    Dim dicDb As Scripting.Dictionary
+
+    On Error GoTo DbListErr
+    Set colRows = m_Conn.QueryRows("PRAGMA database_list;")
+    For Each dicRow In colRows
+        Set dicDb = New Scripting.Dictionary
+        dicDb("seq") = CLng(Nz(dicRow("seq"), 0))
+        dicDb("name") = CStr(Nz(dicRow("name"), vbNullString))
+        dicDb("file") = CStr(Nz(dicRow("file"), vbNullString))
+        colOut.Add dicDb
+    Next dicRow
+DbListErr:
+    Set ReadAttachedDatabases = colOut
 End Function
 
 Private Function ReadObjectColumns(ByVal strObjName As String) As Collection
@@ -453,14 +506,20 @@ End Function
 ' Multi-Statement SQL Executor & Explain Plan
 ' =============================================================================
 
-Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As Long) As Scripting.Dictionary
+Private Function ExecuteAxLiteSql( _
+    ByVal strSql As String, _
+    ByVal lngRowLimit As Long, _
+    Optional ByVal dicSqlParams As Scripting.Dictionary = Nothing) As Scripting.Dictionary
+
     Dim dicOut As New Scripting.Dictionary
     Dim colStatements As New Collection
+    Dim colResultSets As New Collection
     Dim colCols As Collection
     Dim colRows As Collection
     Dim colOneRow As Collection
     Dim dicColMeta As Scripting.Dictionary
     Dim dicStmtLog As Scripting.Dictionary
+    Dim dicRs As Scripting.Dictionary
     Dim strPending As String
     Dim strRemainder As String
     Dim strStmtPreview As String
@@ -478,6 +537,11 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
     Dim curTotalStart As Currency
     Dim curStmtStart As Currency
     Dim dblStmtMs As Double
+    Dim strEditTable As String
+    Dim colEditPkCols As Collection
+    Dim strLastEditTable As String
+    Dim colLastEditPkCols As Collection
+    Dim dicProg As Scripting.Dictionary
 
     EnsureOpenConn
     If Len(Trim$(strSql)) = 0 Then
@@ -488,6 +552,7 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
     strPending = strSql
     Set colCols = New Collection
     Set colRows = New Collection
+    Set colLastEditPkCols = New Collection
     varLastRowId = 0
 
     Do While Len(Trim$(strPending)) > 0
@@ -507,6 +572,13 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
             If LooksLikeDdlStatement(strStmtPreview) Then
                 m_Conn.ClearStatementCache
                 blnSchemaChanged = True
+            End If
+
+            ' Bind named @param / :param / $param values if provided by AxLite Parameter Bar
+            If Not dicSqlParams Is Nothing Then
+                If dicSqlParams.Count > 0 Then
+                    BindAxLiteSqlParams ptrStmt, dicSqlParams
+                End If
             End If
 
             lngColCount = m_Conn.Driver.GetColumnCount(ptrStmt)
@@ -542,6 +614,18 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
                     Next lngCol
                     colRows.Add colOneRow
                     lngFetched = lngFetched + 1
+
+                    ' Emit WebView2 postMessage progress updates on large fetches & allow cancel
+                    If (lngFetched Mod 1000) = 0 Then
+                        If Not m_Bridge Is Nothing Then
+                            Set dicProg = New Scripting.Dictionary
+                            dicProg("fetched") = lngFetched
+                            dicProg("statementIndex") = lngStmtIndex
+                            m_Bridge.EmitEvent "query.progress", dicProg
+                        End If
+                        DoEvents
+                    End If
+
                     lngRc = m_Conn.Driver.StepStmt(ptrStmt)
                 Loop
 
@@ -553,6 +637,30 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
                 m_Conn.Driver.FinalizeStmt ptrStmt
                 ptrStmt = 0
                 dblStmtMs = ElapsedPerfMs(curStmtStart)
+
+                ' Detect whether this result set targets a single editable table with PK columns
+                Dim strRawStmt As String
+                Dim lngRawLen As Long
+                lngRawLen = Len(strPending) - Len(strRemainder)
+                strRawStmt = IIf(lngRawLen > 0, Left$(strPending, lngRawLen), strPending)
+                strEditTable = vbNullString
+                Set colEditPkCols = New Collection
+                DetectEditableTableForSql strRawStmt, colCols, strEditTable, colEditPkCols
+                strLastEditTable = strEditTable
+                Set colLastEditPkCols = colEditPkCols
+
+                Set dicRs = New Scripting.Dictionary
+                dicRs("index") = colResultSets.Count + 1
+                dicRs("statementIndex") = lngStmtIndex
+                dicRs("sqlPreview") = Left$(strStmtPreview, 140)
+                Set dicRs("columns") = colCols
+                Set dicRs("rows") = colRows
+                dicRs("rowCount") = colRows.Count
+                dicRs("truncated") = blnTruncated
+                dicRs("elapsedMs") = dblStmtMs
+                dicRs("editableTable") = strEditTable
+                Set dicRs("pkColumns") = colEditPkCols
+                colResultSets.Add dicRs
 
                 Set dicStmtLog = New Scripting.Dictionary
                 dicStmtLog("index") = lngStmtIndex
@@ -600,6 +708,9 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
     Set dicOut("rows") = colRows
     dicOut("rowCount") = colRows.Count
     dicOut("truncated") = blnTruncated
+    dicOut("editableTable") = strLastEditTable
+    Set dicOut("pkColumns") = colLastEditPkCols
+    Set dicOut("resultSets") = colResultSets
     dicOut("totalChanges") = lngTotalChanges
     dicOut("lastInsertRowId") = varLastRowId
     dicOut("totalElapsedMs") = ElapsedPerfMs(curTotalStart)
@@ -610,25 +721,493 @@ Private Function ExecuteAxLiteSql(ByVal strSql As String, ByVal lngRowLimit As L
     Set ExecuteAxLiteSql = dicOut
 End Function
 
+Private Sub BindAxLiteSqlParams(ByVal ptrStmt As LongPtr, ByVal dicParams As Scripting.Dictionary)
+    Dim lngCount As Long
+    Dim lngIdx As Long
+    Dim strRawName As String
+    Dim strBare As String
+    Dim varVal As Variant
+    Dim blnMatched As Boolean
+    Dim strVal As String
+
+    lngCount = m_Conn.Driver.GetParamCount(ptrStmt)
+    If lngCount <= 0 Then Exit Sub
+
+    For lngIdx = 1 To lngCount
+        strRawName = m_Conn.Driver.GetParamName(ptrStmt, lngIdx)
+        If Len(strRawName) > 0 Then
+            strBare = strRawName
+            If Left$(strBare, 1) = "@" Or Left$(strBare, 1) = ":" Or Left$(strBare, 1) = "$" Then
+                strBare = Mid$(strBare, 2)
+            End If
+
+            blnMatched = False
+            If dicParams.Exists(strRawName) Then
+                varVal = dicParams(strRawName)
+                blnMatched = True
+            ElseIf dicParams.Exists(strBare) Then
+                varVal = dicParams(strBare)
+                blnMatched = True
+            ElseIf dicParams.Exists("@" & strBare) Then
+                varVal = dicParams("@" & strBare)
+                blnMatched = True
+            ElseIf dicParams.Exists(":" & strBare) Then
+                varVal = dicParams(":" & strBare)
+                blnMatched = True
+            End If
+
+            If blnMatched Then
+                If IsNull(varVal) Or IsEmpty(varVal) Then
+                    m_Conn.Driver.BindNull ptrStmt, lngIdx
+                ElseIf VarType(varVal) = vbBoolean Then
+                    m_Conn.Driver.BindInt32 ptrStmt, lngIdx, IIf(CBool(varVal), 1, 0)
+                ElseIf VarType(varVal) = vbInteger Or VarType(varVal) = vbLong Then
+                    m_Conn.Driver.BindInt32 ptrStmt, lngIdx, CLng(varVal)
+                ElseIf VarType(varVal) = vbDouble Or VarType(varVal) = vbSingle Then
+                    m_Conn.Driver.BindDouble ptrStmt, lngIdx, CDbl(varVal)
+                Else
+                    strVal = CStr(varVal)
+                    If StrComp(strVal, "NULL", vbTextCompare) = 0 Then
+                        m_Conn.Driver.BindNull ptrStmt, lngIdx
+                    Else
+                        m_Conn.Driver.BindText ptrStmt, lngIdx, strVal
+                    End If
+                End If
+            End If
+        End If
+    Next lngIdx
+End Sub
+
+Private Sub DetectEditableTableForSql( _
+    ByVal strSqlPreview As String, _
+    ByVal colCols As Collection, _
+    ByRef strTableOut As String, _
+    ByRef colPkColsOut As Collection)
+
+    Dim strClean As String
+    Dim strUpper As String
+    Dim lngFrom As Long
+    Dim strAfterFrom As String
+    Dim strCandidate As String
+    Dim lngPos As Long
+    Dim strCh As String
+    Dim colInfo As Collection
+    Dim dicRow As Scripting.Dictionary
+    Dim dicResultCols As Scripting.Dictionary
+    Dim dicCol As Scripting.Dictionary
+    Dim colTablePks As New Collection
+    Dim varPk As Variant
+
+    strTableOut = vbNullString
+    Set colPkColsOut = New Collection
+
+    strClean = StripSqlLeadingComments(strSqlPreview)
+    strUpper = UCase$(strClean)
+    If Left$(strUpper, 7) <> "SELECT " Then Exit Sub
+    If InStr(1, strUpper, " JOIN ", vbBinaryCompare) > 0 Then Exit Sub
+    If InStr(1, strUpper, " GROUP BY ", vbBinaryCompare) > 0 Then Exit Sub
+    If InStr(1, strUpper, " UNION ", vbBinaryCompare) > 0 Then Exit Sub
+    If InStr(1, strUpper, " DISTINCT ", vbBinaryCompare) > 0 Then Exit Sub
+
+    lngFrom = InStr(1, strUpper, " FROM ", vbBinaryCompare)
+    If lngFrom <= 0 Then Exit Sub
+
+    strAfterFrom = LTrim$(Mid$(strClean, lngFrom + 6))
+    If Len(strAfterFrom) = 0 Then Exit Sub
+
+    If Left$(strAfterFrom, 1) = """" Then
+        lngPos = InStr(2, strAfterFrom, """", vbBinaryCompare)
+        If lngPos > 2 Then strCandidate = Mid$(strAfterFrom, 2, lngPos - 2)
+    ElseIf Left$(strAfterFrom, 1) = "[" Then
+        lngPos = InStr(2, strAfterFrom, "]", vbBinaryCompare)
+        If lngPos > 2 Then strCandidate = Mid$(strAfterFrom, 2, lngPos - 2)
+    Else
+        For lngPos = 1 To Len(strAfterFrom)
+            strCh = Mid$(strAfterFrom, lngPos, 1)
+            If strCh = " " Or strCh = ";" Or strCh = "," Or strCh = ")" Or strCh = vbTab Then Exit For
+        Next lngPos
+        strCandidate = Left$(strAfterFrom, lngPos - 1)
+    End If
+
+    If Len(strCandidate) = 0 Then Exit Sub
+    If Not m_Conn.TableExists(strCandidate) Then Exit Sub
+    ' Skip views (only real tables are directly editable)
+    If StrComp(CStr(Nz(m_Conn.QueryScalar("SELECT type FROM sqlite_master WHERE LOWER(name) = LOWER(?);", strCandidate), vbNullString)), "table", vbTextCompare) <> 0 Then
+        Exit Sub
+    End If
+
+    Set dicResultCols = NewTextDict()
+    For Each dicCol In colCols
+        dicResultCols(CStr(dicCol("name"))) = True
+    Next dicCol
+
+    Set colInfo = m_Conn.QueryRows("PRAGMA table_xinfo(" & QuoteSQLiteIdent(strCandidate) & ");")
+    For Each dicRow In colInfo
+        If CLng(Nz(dicRow("pk"), 0)) > 0 Then
+            colTablePks.Add CStr(dicRow("name"))
+        End If
+    Next dicRow
+
+    If colTablePks.Count = 0 Then Exit Sub
+    For Each varPk In colTablePks
+        If Not dicResultCols.Exists(CStr(varPk)) Then Exit Sub
+    Next varPk
+
+    strTableOut = strCandidate
+    Set colPkColsOut = colTablePks
+End Sub
+
+Private Function StripSqlLeadingComments(ByVal strSql As String) As String
+    Dim strWork As String
+    Dim lngNl As Long
+    Dim lngEnd As Long
+    strWork = LTrim$(strSql)
+    Do
+        If Left$(strWork, 2) = "--" Then
+            lngNl = InStr(1, strWork, vbLf, vbBinaryCompare)
+            If lngNl = 0 Then
+                strWork = vbNullString
+                Exit Do
+            End If
+            strWork = LTrim$(Mid$(strWork, lngNl + 1))
+        ElseIf Left$(strWork, 2) = "/*" Then
+            lngEnd = InStr(3, strWork, "*/", vbBinaryCompare)
+            If lngEnd = 0 Then Exit Do
+            strWork = LTrim$(Mid$(strWork, lngEnd + 2))
+        Else
+            Exit Do
+        End If
+    Loop
+    StripSqlLeadingComments = strWork
+End Function
+
 Private Function ExplainAxLiteSql(ByVal strSql As String) As Scripting.Dictionary
     Dim dicOut As New Scripting.Dictionary
     Dim colNodes As New Collection
+    Dim colSuggestions As New Collection
     Dim colRows As Collection
     Dim dicRow As Scripting.Dictionary
     Dim dicNode As Scripting.Dictionary
+    Dim strDetail As String
+    Dim strUpper As String
+    Dim blnFullScan As Boolean
+    Dim strScanTable As String
+    Dim lngAfterScan As Long
+    Dim lngSpace As Long
+    Dim strHint As String
 
     EnsureOpenConn
     Set colRows = m_Conn.QueryRows("EXPLAIN QUERY PLAN " & Trim$(strSql))
     For Each dicRow In colRows
+        strDetail = CStr(Nz(dicRow("detail"), vbNullString))
+        strUpper = UCase$(strDetail)
+        blnFullScan = (InStr(1, strUpper, "SCAN ", vbBinaryCompare) > 0) And _
+                      (InStr(1, strUpper, "USING INDEX", vbBinaryCompare) = 0) And _
+                      (InStr(1, strUpper, "USING COVERING INDEX", vbBinaryCompare) = 0) And _
+                      (InStr(1, strUpper, "INTEGER PRIMARY KEY", vbBinaryCompare) = 0) And _
+                      (InStr(1, strUpper, "SUBQUERY", vbBinaryCompare) = 0)
+
+        strHint = vbNullString
+        If blnFullScan Then
+            lngAfterScan = InStr(1, strUpper, "SCAN ", vbBinaryCompare) + 5
+            strScanTable = Trim$(Mid$(strDetail, lngAfterScan))
+            If UCase$(Left$(strScanTable, 6)) = "TABLE " Then strScanTable = Trim$(Mid$(strScanTable, 7))
+            lngSpace = InStr(1, strScanTable, " ", vbBinaryCompare)
+            If lngSpace > 0 Then strScanTable = Left$(strScanTable, lngSpace - 1)
+            If Len(strScanTable) > 0 Then
+                strHint = "Full table scan on '" & strScanTable & "'. Consider adding an index on filtered/joined columns: CREATE INDEX idx_" & _
+                          Replace(strScanTable, """", "") & "_col ON " & QuoteSQLiteIdent(strScanTable) & " (<filter_col>);"
+                colSuggestions.Add strHint
+            End If
+        End If
+
         Set dicNode = New Scripting.Dictionary
         dicNode("id") = CLng(Nz(dicRow("id"), 0))
         dicNode("parent") = CLng(Nz(dicRow("parent"), 0))
         dicNode("notused") = CLng(Nz(dicRow("notused"), 0))
-        dicNode("detail") = CStr(Nz(dicRow("detail"), vbNullString))
+        dicNode("detail") = strDetail
+        dicNode("isFullScan") = blnFullScan
+        dicNode("suggestion") = strHint
         colNodes.Add dicNode
     Next dicRow
+
     Set dicOut("nodes") = colNodes
+    Set dicOut("suggestions") = colSuggestions
     Set ExplainAxLiteSql = dicOut
+End Function
+
+' Applies batched inline grid updates, inserts, and deletes inside a single SQLite transaction.
+Private Function ApplyAxLiteGridEdits(ByVal dicPayload As Scripting.Dictionary) As Scripting.Dictionary
+    Dim dicOut As New Scripting.Dictionary
+    Dim strTable As String
+    Dim colPkCols As Collection
+    Dim colUpdates As Collection
+    Dim colInserts As Collection
+    Dim colDeletes As Collection
+    Dim colExecSql As New Collection
+    Dim dicItem As Scripting.Dictionary
+    Dim dicChanges As Scripting.Dictionary
+    Dim dicPks As Scripting.Dictionary
+    Dim dicVals As Scripting.Dictionary
+    Dim varKey As Variant
+    Dim strSetSql As String
+    Dim strWhereSql As String
+    Dim strColsSql As String
+    Dim strPhSql As String
+    Dim colParams As Collection
+    Dim strSql As String
+    Dim lngUpdated As Long
+    Dim lngInserted As Long
+    Dim lngDeleted As Long
+
+    EnsureOpenConn
+    strTable = Trim$(CStr(Nz(dicPayload("table"), vbNullString)))
+    If Len(strTable) = 0 Or Not m_Conn.TableExists(strTable) Then
+        RaiseSQLiteError sqErrInvalidArgument, "clsAxLiteHost.ApplyAxLiteGridEdits", _
+            "Valid SQLite table name is required for grid edits."
+    End If
+
+    If dicPayload.Exists("pkColumns") And IsObject(dicPayload("pkColumns")) Then Set colPkCols = dicPayload("pkColumns")
+    If dicPayload.Exists("updates") And IsObject(dicPayload("updates")) Then Set colUpdates = dicPayload("updates")
+    If dicPayload.Exists("inserts") And IsObject(dicPayload("inserts")) Then Set colInserts = dicPayload("inserts")
+    If dicPayload.Exists("deletes") And IsObject(dicPayload("deletes")) Then Set colDeletes = dicPayload("deletes")
+
+    m_Conn.BeginTrans
+    On Error GoTo GridEditFail
+
+    ' 1. Updates
+    If Not colUpdates Is Nothing Then
+        For Each dicItem In colUpdates
+            Set dicPks = dicItem("pkValues")
+            Set dicChanges = dicItem("changes")
+            If Not dicChanges Is Nothing And dicChanges.Count > 0 Then
+                strSetSql = vbNullString
+                strWhereSql = vbNullString
+                Set colParams = New Collection
+                For Each varKey In dicChanges.Keys
+                    If Len(strSetSql) > 0 Then strSetSql = strSetSql & ", "
+                    strSetSql = strSetSql & QuoteSQLiteIdent(CStr(varKey)) & " = ?"
+                    colParams.Add dicChanges(varKey)
+                Next varKey
+                For Each varKey In dicPks.Keys
+                    If Len(strWhereSql) > 0 Then strWhereSql = strWhereSql & " AND "
+                    If IsNull(dicPks(varKey)) Then
+                        strWhereSql = strWhereSql & QuoteSQLiteIdent(CStr(varKey)) & " IS NULL"
+                    Else
+                        strWhereSql = strWhereSql & QuoteSQLiteIdent(CStr(varKey)) & " = ?"
+                        colParams.Add dicPks(varKey)
+                    End If
+                Next varKey
+                strSql = "UPDATE " & QuoteSQLiteIdent(strTable) & " SET " & strSetSql & " WHERE " & strWhereSql & ";"
+                lngUpdated = lngUpdated + m_Conn.ExecuteParams(strSql, colParams)
+                colExecSql.Add strSql
+            End If
+        Next dicItem
+    End If
+
+    ' 2. Inserts
+    If Not colInserts Is Nothing Then
+        For Each dicItem In colInserts
+            Set dicVals = dicItem("values")
+            strColsSql = vbNullString
+            strPhSql = vbNullString
+            Set colParams = New Collection
+            If Not dicVals Is Nothing Then
+                For Each varKey In dicVals.Keys
+                    If Not IsEmpty(dicVals(varKey)) Then
+                        If Len(strColsSql) > 0 Then
+                            strColsSql = strColsSql & ", "
+                            strPhSql = strPhSql & ", "
+                        End If
+                        strColsSql = strColsSql & QuoteSQLiteIdent(CStr(varKey))
+                        strPhSql = strPhSql & "?"
+                        colParams.Add dicVals(varKey)
+                    End If
+                Next varKey
+            End If
+            If Len(strColsSql) = 0 Then
+                strSql = "INSERT INTO " & QuoteSQLiteIdent(strTable) & " DEFAULT VALUES;"
+                lngInserted = lngInserted + m_Conn.ExecuteParams(strSql, Empty)
+            Else
+                strSql = "INSERT INTO " & QuoteSQLiteIdent(strTable) & " (" & strColsSql & ") VALUES (" & strPhSql & ");"
+                lngInserted = lngInserted + m_Conn.ExecuteParams(strSql, colParams)
+            End If
+            colExecSql.Add strSql
+        Next dicItem
+    End If
+
+    ' 3. Deletes
+    If Not colDeletes Is Nothing Then
+        For Each dicItem In colDeletes
+            Set dicPks = dicItem("pkValues")
+            strWhereSql = vbNullString
+            Set colParams = New Collection
+            For Each varKey In dicPks.Keys
+                If Len(strWhereSql) > 0 Then strWhereSql = strWhereSql & " AND "
+                If IsNull(dicPks(varKey)) Then
+                    strWhereSql = strWhereSql & QuoteSQLiteIdent(CStr(varKey)) & " IS NULL"
+                Else
+                    strWhereSql = strWhereSql & QuoteSQLiteIdent(CStr(varKey)) & " = ?"
+                    colParams.Add dicPks(varKey)
+                End If
+            Next varKey
+            strSql = "DELETE FROM " & QuoteSQLiteIdent(strTable) & " WHERE " & strWhereSql & ";"
+            lngDeleted = lngDeleted + m_Conn.ExecuteParams(strSql, colParams)
+            colExecSql.Add strSql
+        Next dicItem
+    End If
+
+    m_Conn.CommitTrans
+
+    dicOut("updated") = lngUpdated
+    dicOut("inserted") = lngInserted
+    dicOut("deleted") = lngDeleted
+    dicOut("total") = lngUpdated + lngInserted + lngDeleted
+    Set dicOut("executedSql") = colExecSql
+    Set ApplyAxLiteGridEdits = dicOut
+    Exit Function
+
+GridEditFail:
+    Dim lngErrNum As Long
+    Dim strErrSrc As String
+    Dim strErrDesc As String
+    lngErrNum = Err.Number
+    strErrSrc = Err.Source
+    strErrDesc = Err.Description
+    m_Conn.RollbackTrans
+    Err.Raise lngErrNum, strErrSrc, strErrDesc
+End Function
+
+' Lists all non-system local and linked tables in CurrentDb for AxLite Access <-> SQLite wizard.
+Private Function ListAccessDbTables() As Scripting.Dictionary
+    Dim dicOut As New Scripting.Dictionary
+    Dim colTables As New Collection
+    Dim tdf As DAO.TableDef
+    Dim dicTbl As Scripting.Dictionary
+    Dim strName As String
+    Dim lngCount As Long
+
+    For Each tdf In CurrentDb.TableDefs
+        strName = tdf.Name
+        If Left$(strName, 4) <> "MSys" And Left$(strName, 4) <> "USys" And Left$(strName, 1) <> "~" Then
+            Set dicTbl = New Scripting.Dictionary
+            dicTbl("name") = strName
+            dicTbl("isLinked") = (Len(tdf.Connect) > 0)
+            lngCount = -1
+            On Error Resume Next
+            lngCount = tdf.RecordCount
+            On Error GoTo 0
+            dicTbl("rowCount") = lngCount
+            colTables.Add dicTbl
+        End If
+    Next tdf
+
+    dicOut("accessDbName") = CurrentProject.Name
+    Set dicOut("tables") = colTables
+    Set ListAccessDbTables = dicOut
+End Function
+
+Private Function ImportAccessTableToSqlite(ByVal dicPayload As Scripting.Dictionary) As Scripting.Dictionary
+    Dim dicOut As New Scripting.Dictionary
+    Dim strSrc As String
+    Dim strDst As String
+    Dim blnOverwrite As Boolean
+    Dim lngRows As Long
+
+    EnsureOpenConn
+    strSrc = Trim$(CStr(Nz(dicPayload("accessTable"), vbNullString)))
+    strDst = Trim$(CStr(Nz(dicPayload("targetTable"), strSrc)))
+    blnOverwrite = CBool(Nz(dicPayload("overwrite"), True))
+
+    lngRows = m_Conn.NewAccessBridge(CurrentDb).ExportAccessToSQLite(strSrc, strDst, blnOverwrite)
+    dicOut("rowsExported") = lngRows
+    dicOut("targetTable") = strDst
+    Set dicOut("init") = BuildInitPayload()
+    Set ImportAccessTableToSqlite = dicOut
+End Function
+
+Private Function ExportSqliteToAccessTable(ByVal dicPayload As Scripting.Dictionary) As Scripting.Dictionary
+    Dim dicOut As New Scripting.Dictionary
+    Dim strSrc As String
+    Dim strDst As String
+    Dim blnOverwrite As Boolean
+    Dim lngRows As Long
+
+    EnsureOpenConn
+    strSrc = Trim$(CStr(Nz(dicPayload("sourceSqlOrTable"), vbNullString)))
+    strDst = Trim$(CStr(Nz(dicPayload("targetAccessTable"), vbNullString)))
+    blnOverwrite = CBool(Nz(dicPayload("overwrite"), True))
+
+    lngRows = m_Conn.NewAccessBridge(CurrentDb).ImportSQLiteToAccess(strSrc, strDst, blnOverwrite)
+    dicOut("rowsImported") = lngRows
+    dicOut("targetAccessTable") = strDst
+    Set ExportSqliteToAccessTable = dicOut
+End Function
+
+Private Function HandleAttachDatabase(ByVal dicPayload As Scripting.Dictionary) As Scripting.Dictionary
+    Dim dicOut As New Scripting.Dictionary
+    Dim strPath As String
+    Dim strAlias As String
+    Dim objDlg As Object
+
+    EnsureOpenConn
+    strPath = Trim$(CStr(Nz(dicPayload("dbPath"), vbNullString)))
+    strAlias = Trim$(CStr(Nz(dicPayload("alias"), vbNullString)))
+
+    If Len(strPath) = 0 Then
+        Set objDlg = Application.FileDialog(MSO_FILE_DIALOG_OPEN)
+        objDlg.Title = "Attach SQLite Database"
+        objDlg.AllowMultiSelect = False
+        objDlg.InitialFileName = CurrentProject.Path & "\"
+        On Error Resume Next
+        objDlg.Filters.Clear
+        objDlg.Filters.Add "SQLite Databases (*.db; *.sqlite; *.sqlite3)", "*.db;*.sqlite;*.sqlite3"
+        objDlg.Filters.Add "All Files (*.*)", "*.*"
+        On Error GoTo 0
+        If Not objDlg.Show Then
+            dicOut("cancelled") = True
+            Set HandleAttachDatabase = dicOut
+            Exit Function
+        End If
+        strPath = CStr(objDlg.SelectedItems(1))
+    End If
+
+    If Len(strAlias) = 0 Then
+        strAlias = ExtractLeafName(strPath)
+        If InStr(1, strAlias, ".", vbBinaryCompare) > 0 Then
+            strAlias = Left$(strAlias, InStrRev(strAlias, ".") - 1)
+        End If
+        strAlias = Replace(Replace(strAlias, " ", "_"), "-", "_")
+        If Len(strAlias) = 0 Then strAlias = "attached_db"
+    End If
+
+    m_Conn.ExecuteSql "ATTACH DATABASE ? AS " & QuoteSQLiteIdent(strAlias) & ";", strPath
+    m_Conn.ClearStatementCache
+
+    dicOut("cancelled") = False
+    dicOut("alias") = strAlias
+    dicOut("dbPath") = strPath
+    Set dicOut("init") = BuildInitPayload()
+    Set HandleAttachDatabase = dicOut
+End Function
+
+Private Function HandleDetachDatabase(ByVal strAlias As String) As Scripting.Dictionary
+    Dim dicOut As New Scripting.Dictionary
+    Dim strClean As String
+
+    EnsureOpenConn
+    strClean = Trim$(strAlias)
+    If Len(strClean) = 0 Or StrComp(strClean, "main", vbTextCompare) = 0 Or StrComp(strClean, "temp", vbTextCompare) = 0 Then
+        RaiseSQLiteError sqErrInvalidArgument, "clsAxLiteHost.HandleDetachDatabase", _
+            "Cannot detach '" & strClean & "'. Specify an attached database alias."
+    End If
+
+    m_Conn.ExecuteSql "DETACH DATABASE " & QuoteSQLiteIdent(strClean) & ";"
+    m_Conn.ClearStatementCache
+
+    dicOut("detached") = strClean
+    Set dicOut("init") = BuildInitPayload()
+    Set HandleDetachDatabase = dicOut
 End Function
 
 Private Function ReadJsonSafeColumn(ByVal ptrStmt As LongPtr, ByVal lngZeroCol As Long) As Variant
@@ -1002,6 +1581,7 @@ Private Function MapErrNumberToCode(ByVal lngErrNum As Long) As String
         Case sqErrValidation: MapErrNumberToCode = "ValidationError"
         Case sqErrNotFound: MapErrNumberToCode = "NotFound"
         Case sqErrInvalidArgument: MapErrNumberToCode = "BadRequest"
+        Case sqErrConcurrency: MapErrNumberToCode = "ConcurrencyError"
         Case Else: MapErrNumberToCode = "SQLiteError"
     End Select
 End Function

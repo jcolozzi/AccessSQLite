@@ -116,6 +116,8 @@ Private Declare PtrSafe Function ws_backup_step Lib "winsqlite3.dll" Alias "sqli
     ByVal ptrBackup As LongPtr, ByVal lngPages As Long) As Long
 Private Declare PtrSafe Function ws_backup_finish Lib "winsqlite3.dll" Alias "sqlite3_backup_finish" ( _
     ByVal ptrBackup As LongPtr) As Long
+Private Declare PtrSafe Sub ws_interrupt Lib "winsqlite3.dll" Alias "sqlite3_interrupt" ( _
+    ByVal ptrDb As LongPtr)
 
 Private m_LibHandle As LongPtr
 Private m_LastInitErr As String
@@ -444,4 +446,8 @@ Private Function ISQLiteDriver_BackupDatabase( _
         ISQLiteDriver_BackupDatabase = lngStepRc
     End If
 End Function
+
+Private Sub ISQLiteDriver_InterruptDb(ByVal ptrDb As LongPtr)
+    If ptrDb <> 0 Then ws_interrupt ptrDb
+End Sub
 

@@ -1,10 +1,12 @@
 // @ts-check
 /**
- * AxLite — JS <-> Access Edge Browser Control Bridge
- * Adapted from Access Designer's proven OutboxTransport + chunked receivePart pattern:
- *   - JS queues envelopes in OutboxTransport; VBA polls AxLite.bridge.peek() via RetrieveJavascriptValue
- *   - VBA acks processed sequence numbers via ExecuteJavascript("AxLite.bridge.ack(seq)")
- *   - VBA sends responses via ExecuteJavascript("AxLite.bridge.receive(...)") or chunked receivePart(...)
+ * AxLite — JS <-> Access WebView2 / Edge Bridge
+ * Primary transport (AccessWebview):
+ *   - Uses native window.chrome.webview.hostObjects.axlite.DispatchJson(json)
+ *     for zero-polling, full-UTF16, unlimited-size async RPC calls
+ *   - Listens on window.chrome.webview 'message' events for VBA -> JS pushes
+ * Legacy fallback (Access Edge Browser Control):
+ *   - OutboxTransport + chunked receivePart pattern if hostObjects.axlite is absent
  */
 (function (AxLite) {
     'use strict';
@@ -55,6 +57,72 @@
         }
     }
 
+    class WebView2HostTransport {
+        #host;
+        #onReceive;
+        #pendingCount = 0;
+        #chain = Promise.resolve();
+
+        /**
+         * @param {any} hostProxy
+         * @param {(msg: any) => void} onReceive
+         */
+        constructor(hostProxy, onReceive) {
+            this.#host = hostProxy;
+            this.#onReceive = onReceive;
+
+            const webview = window.chrome && window.chrome.webview;
+            if (webview && typeof webview.addEventListener === 'function') {
+                webview.addEventListener('message', (ev) => {
+                    try {
+                        const payload = (typeof ev.data === 'string') ? JSON.parse(ev.data) : ev.data;
+                        if (payload && typeof payload === 'object') {
+                            this.#onReceive(payload);
+                        }
+                    } catch (err) {
+                        console.error('WebView2 message parse error:', err);
+                    }
+                });
+            }
+        }
+
+        send(envelope) {
+            this.#pendingCount++;
+            const rawReq = JSON.stringify(envelope);
+            this.#chain = this.#chain
+                .then(async () => {
+                    const replyJson = await this.#host.DispatchJson(rawReq);
+                    const replyObj = (typeof replyJson === 'string') ? JSON.parse(replyJson) : replyJson;
+                    this.#onReceive(replyObj);
+                })
+                .catch((err) => {
+                    this.#onReceive({
+                        id: envelope.id,
+                        ok: false,
+                        error: {
+                            code: 'BridgeError',
+                            message: (err && err.message) ? err.message : String(err || 'WebView2 host call failed.')
+                        }
+                    });
+                })
+                .finally(() => {
+                    this.#pendingCount = Math.max(0, this.#pendingCount - 1);
+                });
+        }
+
+        peek() {
+            return '';
+        }
+
+        ack(_seq) {
+            // No-op for direct WebView2 hostObjects RPC
+        }
+
+        get pending() {
+            return this.#pendingCount;
+        }
+    }
+
     class Bridge {
         static TIMEOUT_MS = 45000;
 
@@ -66,10 +134,12 @@
 
         connected = false;
         lastTrace = null;
+        transportMode = 'outbox';
 
-        constructor(transport, events) {
+        constructor(transport, events, mode = 'outbox') {
             this.#transport = transport;
             this.#events = events;
+            this.transportMode = mode;
         }
 
         /**
@@ -154,8 +224,18 @@
     });
 
     const events = new EventBus();
-    const transport = new OutboxTransport();
-    const bridge = new Bridge(transport, events);
+    const wv2Host = window.chrome && window.chrome.webview && window.chrome.webview.hostObjects
+        ? window.chrome.webview.hostObjects.axlite
+        : null;
+
+    let bridge;
+    if (wv2Host) {
+        const transport = new WebView2HostTransport(wv2Host, (msg) => bridge.receive(msg));
+        bridge = new Bridge(transport, events, 'webview2');
+    } else {
+        const transport = new OutboxTransport();
+        bridge = new Bridge(transport, events, 'outbox');
+    }
 
     AxLite.events = events;
     AxLite.bridge = bridge;

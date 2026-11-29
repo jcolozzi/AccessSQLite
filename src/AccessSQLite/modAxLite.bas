@@ -220,13 +220,138 @@ End Function
 
 ' Evaluates JavaScript inside an open AxLite window (used by automated UI verification).
 Public Function AxLiteEvalJs(ByVal strHostKey As String, ByVal strScript As String) As String
-    Dim objEdge As Object
+    Dim frmEditor As Form_frmAxLite
+    Dim p As Wv2Pane
+    Dim strRaw As String
+
     If Len(strHostKey) > 0 Then
-        Set objEdge = m_colAxLiteWindows(strHostKey).ctlWebHost
+        Set frmEditor = m_colAxLiteWindows(strHostKey)
     Else
-        Set objEdge = Forms("frmAxLite").ctlWebHost
+        Set frmEditor = Forms("frmAxLite")
     End If
-    objEdge.ExecuteJavascript "try { window.__axEval = String((0, eval)(" & LibJSON.Serialize(strScript) & ")) } " & _
-        "catch (e) { window.__axEval = 'Error: ' + e.message }"
-    AxLiteEvalJs = Nz(objEdge.RetrieveJavascriptValue("window.__axEval"), vbNullString)
+
+    Set p = frmEditor.ActivePane
+    If p Is Nothing Then
+        AxLiteEvalJs = "Error: WebView2 pane is not initialized."
+        Exit Function
+    End If
+
+    strRaw = p.EvalSync( _
+        "(function(){ try { return String((0, eval)(" & LibJSON.Serialize(strScript) & ")); } " & _
+        "catch (e) { return 'Error: ' + (e && e.message ? e.message : String(e)); } })()")
+    AxLiteEvalJs = UnquoteEvalJsonString(strRaw)
+End Function
+
+Private Function UnquoteEvalJsonString(ByVal strJson As String) As String
+    Dim udtParsed As ParseResult
+    If Len(strJson) >= 2 And Left$(strJson, 1) = Chr$(34) And Right$(strJson, 1) = Chr$(34) Then
+        udtParsed = LibJSON.Parse(strJson)
+        If udtParsed.IsValid And Not IsObject(udtParsed.Value) And Not IsNull(udtParsed.Value) Then
+            UnquoteEvalJsonString = CStr(udtParsed.Value)
+            Exit Function
+        End If
+    End If
+    UnquoteEvalJsonString = strJson
+End Function
+
+' Automated live verification: launches AxLite via AccessWebview, verifies Monaco + RPC + SQL + Resize survival.
+Public Function VerifyAxLiteWebViewLive(Optional ByVal blnKeepOpen As Boolean = False) As String
+    Dim strStage As String
+    Dim strKey As String
+    Dim frmEditor As Form_frmAxLite
+    Dim p As Wv2Pane
+    Dim t0 As Single
+    Dim strTransport As String
+    Dim strConnected As String
+    Dim strMonaco As String
+    Dim strUrl As String
+    Dim strStatus As String
+    Dim strGridRows As String
+    Dim wInit As String
+    Dim wShrink As String
+    Dim wGrow As String
+
+    On Error GoTo ErrHandler
+
+    strStage = "1-OpenAxLite"
+    strKey = OpenAxLite(vbNullString)
+    Set frmEditor = m_colAxLiteWindows(strKey)
+
+    strStage = "2-WaitForPane"
+    t0 = Timer
+    Do
+        DoEvents
+        Set p = frmEditor.ActivePane
+        If Not (p Is Nothing) Then
+            If p.IsReady Then Exit Do
+        End If
+    Loop While (Timer - t0) < 15
+    If p Is Nothing Then
+        VerifyAxLiteWebViewLive = "FAIL: ActivePane did not initialize within 15s"
+        GoTo Cleanup
+    End If
+
+    strStage = "3-WaitForMonacoAndBridge"
+    t0 = Timer
+    Do
+        DoEvents
+        strConnected = UnquoteEvalJsonString(p.EvalSync("window.AxLite && window.AxLite.bridge ? String(window.AxLite.bridge.connected) : 'none'"))
+        strMonaco = UnquoteEvalJsonString(p.EvalSync("window.AxLite && window.AxLite.app ? 'ready' : 'pending'"))
+        If strConnected = "true" And strMonaco = "ready" Then Exit Do
+    Loop While (Timer - t0) < 20
+
+    strTransport = UnquoteEvalJsonString(p.EvalSync("window.AxLite && window.AxLite.bridge ? String(window.AxLite.bridge.transportMode) : 'unknown'"))
+    strUrl = p.View_GetSource()
+    strStatus = UnquoteEvalJsonString(p.EvalSync("document.querySelector('.ss-status-ok') ? document.querySelector('.ss-status-ok').textContent : ''"))
+
+    If strConnected <> "true" Or strMonaco <> "ready" Then
+        VerifyAxLiteWebViewLive = "FAIL at [" & strStage & "] | connected=" & strConnected & _
+            " | monaco=" & strMonaco & " | transport=" & strTransport & " | url=" & strUrl
+        GoTo Cleanup
+    End If
+
+    strStage = "4-WaitForInitialResultRows"
+    t0 = Timer
+    Do
+        DoEvents
+        strGridRows = UnquoteEvalJsonString(p.EvalSync("String(document.querySelectorAll('.ss-grid tbody tr').length)"))
+        If Val(strGridRows) > 0 Then Exit Do
+    Loop While (Timer - t0) < 8
+
+    strStage = "5-ResizeSurvival"
+    wInit = UnquoteEvalJsonString(p.EvalSync("window.innerWidth + 'x' + window.innerHeight"))
+    frmEditor.InsideWidth = 11000
+    frmEditor.InsideHeight = 7200
+    DoEvents
+    wShrink = UnquoteEvalJsonString(frmEditor.ActivePane.EvalSync("window.innerWidth + 'x' + window.innerHeight"))
+
+    frmEditor.InsideWidth = 18000
+    frmEditor.InsideHeight = 11000
+    DoEvents
+    Set p = frmEditor.ActivePane
+    If p Is Nothing Then
+        VerifyAxLiteWebViewLive = "FAIL: ActivePane lost after Grow resize"
+        GoTo Cleanup
+    End If
+    wGrow = UnquoteEvalJsonString(p.EvalSync("window.innerWidth + 'x' + window.innerHeight"))
+
+    VerifyAxLiteWebViewLive = "PASS | transport=" & strTransport & " | status=[" & strStatus & _
+        "] | gridRows=" & strGridRows & " | url=" & strUrl & _
+        " | viewport=" & wInit & "->" & wShrink & "->" & wGrow
+
+Cleanup:
+    If Not blnKeepOpen Then
+        On Error Resume Next
+        CloseAllAxLiteWindows
+        On Error GoTo 0
+    End If
+    Exit Function
+
+ErrHandler:
+    VerifyAxLiteWebViewLive = "ERROR " & Err.Number & " at [" & strStage & "]: " & Err.Description
+    If Not blnKeepOpen Then
+        On Error Resume Next
+        CloseAllAxLiteWindows
+        On Error GoTo 0
+    End If
 End Function

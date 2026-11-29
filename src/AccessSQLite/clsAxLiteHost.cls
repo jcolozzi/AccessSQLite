@@ -12,29 +12,24 @@ Option Explicit
 ' =============================================================================
 ' clsAxLiteHost
 ' Host controller for the Monaco-based AxLite SQLite front-end client.
-' Drives both the live Edge Browser Control form (frmAxLite) and
-' headless JSON dispatch for automated verification.
+' Drives both the live AccessWebview form (frmAxLite) and headless JSON
+' dispatch for automated verification.
 ' =============================================================================
 
 Private Const SAVED_QUERIES_TABLE As String = "_axlite_saved_queries"
 Private Const LEGACY_SAVED_QUERIES_TABLE As String = "_studio_saved_queries"
-Private Const ACTIVE_TIMER_MS As Long = 40
-Private Const IDLE_TIMER_MS As Long = 150
 Private Const INITIAL_LOAD_DELAY_MS As Long = 15
-Private Const ACTIVE_WINDOW_SEC As Double = 3#
 
 Private Const MSO_FILE_DIALOG_SAVEAS As Long = 2
 Private Const MSO_FILE_DIALOG_OPEN As Long = 3
 
 Private m_frmHost As Access.Form
-Private m_objEdge As Object
 Private m_Bridge As clsSQLiteWebBridge
 Private m_Conn As clsSQLiteConnection
 Private m_CurrentDbPath As String
 
 Private m_blnProcessing As Boolean
 Private m_blnLoadPending As Boolean
-Private m_dblLastActivity As Double
 
 Private Sub Class_Terminate()
     ShutdownHost
@@ -48,19 +43,25 @@ Public Property Get CurrentDatabasePath() As String
     CurrentDatabasePath = m_CurrentDbPath
 End Property
 
+Friend Property Get Bridge() As clsSQLiteWebBridge
+    Set Bridge = m_Bridge
+End Property
+
+Friend Property Get Pane() As Wv2Pane
+    If Not m_Bridge Is Nothing Then Set Pane = m_Bridge.Pane
+End Property
+
 Public Sub StartHost( _
     ByVal frmHost As Access.Form, _
-    ByVal objEdge As Object, _
     Optional ByVal strInitialDbPath As String = vbNullString)
 
     Set m_frmHost = frmHost
-    Set m_objEdge = objEdge
     OpenTargetDatabase ResolveInitialDbPath(strInitialDbPath)
 
     Set m_Bridge = New clsSQLiteWebBridge
-    m_Bridge.InitBridge objEdge
+    m_Bridge.InitBridge Me, frmHost, "subWebView"
 
-    ' Defer Navigate & event wiring to first Timer tick to avoid break-mode errors when launched from Immediate/Ribbon
+    ' Defer WebView2 InitSpa to a single 15ms timer tick so the form finishes becoming visible and sized
     m_blnLoadPending = True
     m_frmHost.TimerInterval = INITIAL_LOAD_DELAY_MS
 End Sub
@@ -72,56 +73,52 @@ End Sub
 Public Sub ShutdownHost()
     On Error Resume Next
     If Not m_frmHost Is Nothing Then m_frmHost.TimerInterval = 0
+    If Not m_Bridge Is Nothing Then
+        m_Bridge.Shutdown
+        Set m_Bridge = Nothing
+    End If
     If Not m_Conn Is Nothing Then
         m_Conn.CloseConnection
         Set m_Conn = Nothing
     End If
-    Set m_Bridge = Nothing
-    Set m_objEdge = Nothing
     Set m_frmHost = Nothing
     On Error GoTo 0
 End Sub
 
-Public Sub OnBeforeNavigate(ByRef intCancel As Integer, ByVal strUrl As String)
-    If m_Bridge Is Nothing Then Exit Sub
-    If Not m_Bridge.IsAppUrl(strUrl) Then
-        intCancel = True
-    ElseIf strUrl <> "about:blank" Then
-        m_Bridge.MarkNavigating
-    End If
+Public Sub OnResize()
+    If Not m_Bridge Is Nothing Then m_Bridge.ResizeViewport
 End Sub
 
-Public Sub OnDocumentComplete()
-    If m_Bridge Is Nothing Then Exit Sub
-    m_Bridge.MarkReady
-    m_dblLastActivity = Timer
+Public Sub OpenDevTools()
+    If Not m_Bridge Is Nothing Then m_Bridge.OpenDevTools
 End Sub
 
 Public Sub OnTimer()
-    If m_blnProcessing Or m_Bridge Is Nothing Then Exit Sub
+    If m_blnProcessing Then Exit Sub
     m_blnProcessing = True
     On Error GoTo TimerErr
 
-    If m_blnLoadPending Then
+    ' One-shot deferred WebView2 initialization; no ongoing polling timer needed
+    If Not m_frmHost Is Nothing Then m_frmHost.TimerInterval = 0
+
+    If m_blnLoadPending And Not (m_Bridge Is Nothing) Then
         m_blnLoadPending = False
-        m_dblLastActivity = Timer
-        m_objEdge.Properties("OnBeforeNavigation").Value = "[Event Procedure]"
-        m_objEdge.Properties("OnDocumentComplete").Value = "[Event Procedure]"
-        m_Bridge.LoadPage AxLiteHtmlFilePath()
-    Else
-        ProcessBridgeInbox
+        If Not m_Bridge.LoadSpa(AxLiteWebRootFolder(), "axlite/index.html", "axlite.access.local") Then
+            If Not m_frmHost Is Nothing Then
+                m_frmHost.Caption = "AxLite - WebView2 Initialization Failed"
+            End If
+        End If
     End If
 
 TimerDone:
-    If Not m_frmHost Is Nothing Then
-        m_frmHost.TimerInterval = IIf(SecondsElapsed(m_dblLastActivity) < ACTIVE_WINDOW_SEC, ACTIVE_TIMER_MS, IDLE_TIMER_MS)
-    End If
     m_blnProcessing = False
     Exit Sub
 
 TimerErr:
-    If Not m_Bridge Is Nothing Then
-        m_Bridge.EmitEvent "bridge.error", Err.Description
+    If Not m_frmHost Is Nothing Then
+        On Error Resume Next
+        m_frmHost.Caption = "AxLite - Init Error: " & Err.Description
+        On Error GoTo 0
     End If
     Resume TimerDone
 End Sub
@@ -150,25 +147,6 @@ End Function
 ' =============================================================================
 ' Envelope Dispatcher
 ' =============================================================================
-
-Private Sub ProcessBridgeInbox()
-    Dim colEnvelopes As Collection
-    Dim varEnv As Variant
-
-    Set colEnvelopes = m_Bridge.PollOutbox()
-    If colEnvelopes.Count = 0 Then Exit Sub
-
-    m_dblLastActivity = Timer
-    m_Bridge.AckOutbox
-
-    For Each varEnv In colEnvelopes
-        If IsObject(varEnv) Then
-            If TypeOf varEnv Is Scripting.Dictionary Then
-                m_Bridge.SendReply DispatchEnvelope(varEnv)
-            End If
-        End If
-    Next varEnv
-End Sub
 
 Public Function DispatchEnvelope(ByVal dicEnv As Scripting.Dictionary) As Scripting.Dictionary
     Dim dicReply As New Scripting.Dictionary
@@ -953,11 +931,11 @@ Private Function ResolveInitialDbPath(ByVal strCandidate As String) As String
     End If
 End Function
 
-Private Function AxLiteHtmlFilePath() As String
+Private Function AxLiteWebRootFolder() As String
     Dim strRoot As String
     strRoot = GetLibraryDirectory()
     If Right$(strRoot, 1) = "\" Then strRoot = Left$(strRoot, Len(strRoot) - 1)
-    AxLiteHtmlFilePath = strRoot & "\web\axlite\index.html"
+    AxLiteWebRootFolder = strRoot & "\web"
 End Function
 
 Private Function ExtractLeafName(ByVal strPath As String) As String

@@ -287,7 +287,8 @@ Public Function SaveAdoRowToRepository( _
     ByVal objAdoRs As Object, _
     ByVal objRepo As clsSQLiteRepository, _
     Optional ByVal blnDirtyOnly As Boolean = True, _
-    Optional ByVal strExcludeColumn As String = "IsSelected") As Variant
+    Optional ByVal strExcludeColumn As String = "IsSelected", _
+    Optional ByVal strConcurrencyCol As String = vbNullString) As Variant
 
     Dim dictRow As Scripting.Dictionary
     Dim dictMapped As Scripting.Dictionary
@@ -300,6 +301,8 @@ Public Function SaveAdoRowToRepository( _
     Dim lngUpdated As Long
     Dim dictReloaded As Scripting.Dictionary
     Dim varKey As Variant
+    Dim strConcCol As String
+    Dim varConcVal As Variant
 
     If objAdoRs Is Nothing Or objRepo Is Nothing Then
         RaiseSQLiteError sqErrInvalidArgument, "clsSQLiteAdoBridge.SaveAdoRowToRepository", _
@@ -333,11 +336,17 @@ Public Function SaveAdoRowToRepository( _
         blnIsInsert = Not objRepo.ExistsById(varPkVal, True)
     End If
 
+    strConcCol = Trim$(strConcurrencyCol)
     If blnIsInsert Then
         varSavedId = objRepo.InsertRecord(dictMapped, False)
         lngUpdated = 1
     Else
-        lngUpdated = objRepo.UpdateRecord(varPkVal, dictMapped, blnDirtyOnly, False)
+        If Len(strConcCol) > 0 And dictMapped.Exists(strConcCol) Then
+            varConcVal = dictMapped(strConcCol)
+            lngUpdated = objRepo.UpdateRecord(varPkVal, dictMapped, blnDirtyOnly, False, strConcCol, varConcVal)
+        Else
+            lngUpdated = objRepo.UpdateRecord(varPkVal, dictMapped, blnDirtyOnly, False)
+        End If
         varSavedId = varPkVal
     End If
 
@@ -350,6 +359,178 @@ Public Function SaveAdoRowToRepository( _
     End If
 
     SaveAdoRowToRepository = varSavedId
+End Function
+
+' Captures all current primary key values from an ADODB.Recordset so subsequent deletes can be diffed in SaveAdoBatchToRepository.
+Public Function CapturePrimaryKeySnapshot( _
+    ByVal objAdoRs As Object, _
+    ByVal strPrimaryKeyCol As String) As Collection
+
+    Dim colKeys As New Collection
+    Dim objClone As Object
+    Dim varPk As Variant
+
+    If objAdoRs Is Nothing Then
+        Set CapturePrimaryKeySnapshot = colKeys
+        Exit Function
+    End If
+    If objAdoRs.RecordCount = 0 Then
+        Set CapturePrimaryKeySnapshot = colKeys
+        Exit Function
+    End If
+
+    Set objClone = objAdoRs.Clone
+    objClone.MoveFirst
+    Do Until objClone.EOF
+        varPk = objClone.Fields.Item(strPrimaryKeyCol).Value
+        If Not IsUnsetKey(varPk) Then colKeys.Add varPk
+        objClone.MoveNext
+    Loop
+    objClone.Close
+    Set CapturePrimaryKeySnapshot = colKeys
+End Function
+
+' Atomically syncs all inserts, dirty updates, and deletes from a disconnected ADODB.Recordset into SQLite.
+' Pass either explicit deleted PKs (blnKeysAreSnapshot=False) or an initial CapturePrimaryKeySnapshot (blnKeysAreSnapshot=True).
+Public Function SaveAdoBatchToRepository( _
+    ByVal objAdoRs As Object, _
+    ByVal objRepo As clsSQLiteRepository, _
+    Optional ByVal colDeletedOrSnapshotKeys As Collection = Nothing, _
+    Optional ByVal blnKeysAreSnapshot As Boolean = False, _
+    Optional ByVal blnDirtyOnly As Boolean = True, _
+    Optional ByVal strExcludeColumn As String = "IsSelected", _
+    Optional ByVal strConcurrencyCol As String = vbNullString) As Scripting.Dictionary
+
+    Dim dictSummary As Scripting.Dictionary
+    Dim objClone As Object
+    Dim objMap As clsSQLiteTableMap
+    Dim strPkCol As String
+    Dim objPkDef As clsSQLiteColumnDef
+    Dim dictLiveKeys As Scripting.Dictionary
+    Dim dictRow As Scripting.Dictionary
+    Dim dictMapped As Scripting.Dictionary
+    Dim varKey As Variant
+    Dim varPkVal As Variant
+    Dim blnIsInsert As Boolean
+    Dim varSavedId As Variant
+    Dim lngInserted As Long
+    Dim lngUpdated As Long
+    Dim lngDeleted As Long
+    Dim lngUnchanged As Long
+    Dim lngChanged As Long
+    Dim dictReloaded As Scripting.Dictionary
+    Dim strConcCol As String
+    Dim varConcVal As Variant
+    Dim varDelKey As Variant
+
+    If objAdoRs Is Nothing Or objRepo Is Nothing Then
+        RaiseSQLiteError sqErrInvalidArgument, "clsSQLiteAdoBridge.SaveAdoBatchToRepository", _
+            "Both ADODB.Recordset and clsSQLiteRepository are required."
+    End If
+
+    EnsureConn
+    Set objMap = objRepo.TableMap
+    strPkCol = objMap.PrimaryKeyColumn
+    Set objPkDef = objMap.GetColumn(strPkCol)
+    Set dictLiveKeys = NewTextDict()
+    strConcCol = Trim$(strConcurrencyCol)
+
+    m_Conn.BeginTrans
+    On Error GoTo BatchSyncFail
+
+    If objAdoRs.RecordCount > 0 Then
+        Set objClone = objAdoRs.Clone
+        objClone.MoveFirst
+        Do Until objClone.EOF
+            Set dictRow = AdoRowToDictionary(objClone, strExcludeColumn)
+            Set dictMapped = NewTextDict()
+            For Each varKey In dictRow.Keys
+                If objMap.HasColumn(CStr(varKey)) Then
+                    dictMapped(CStr(varKey)) = dictRow(varKey)
+                End If
+            Next varKey
+
+            If dictMapped.Exists(strPkCol) Then
+                varPkVal = dictMapped(strPkCol)
+            Else
+                varPkVal = Empty
+            End If
+
+            If Not objPkDef Is Nothing And objPkDef.IsAutoIncrement Then
+                blnIsInsert = IsUnsetKey(varPkVal)
+            ElseIf IsUnsetKey(varPkVal) Then
+                blnIsInsert = True
+            Else
+                blnIsInsert = Not objRepo.ExistsById(varPkVal, True)
+            End If
+
+            If blnIsInsert Then
+                varSavedId = objRepo.InsertRecord(dictMapped, False)
+                lngInserted = lngInserted + 1
+                dictLiveKeys(CStr(varSavedId)) = True
+                Set dictReloaded = objRepo.FindByIdRaw(varSavedId, True)
+                If Not dictReloaded Is Nothing Then SyncDictIntoCurrentAdoRow objClone, dictReloaded
+            Else
+                dictLiveKeys(CStr(varPkVal)) = True
+                If Len(strConcCol) > 0 And dictMapped.Exists(strConcCol) Then
+                    varConcVal = dictMapped(strConcCol)
+                    lngChanged = objRepo.UpdateRecord(varPkVal, dictMapped, blnDirtyOnly, False, strConcCol, varConcVal)
+                Else
+                    lngChanged = objRepo.UpdateRecord(varPkVal, dictMapped, blnDirtyOnly, False)
+                End If
+                If lngChanged > 0 Then
+                    lngUpdated = lngUpdated + 1
+                    Set dictReloaded = objRepo.FindByIdRaw(varPkVal, True)
+                    If Not dictReloaded Is Nothing Then SyncDictIntoCurrentAdoRow objClone, dictReloaded
+                Else
+                    lngUnchanged = lngUnchanged + 1
+                End If
+            End If
+
+            objClone.MoveNext
+        Loop
+        objClone.Close
+        Set objClone = Nothing
+    End If
+
+    ' Process explicit deletions or snapshot-diffed deletions
+    If Not colDeletedOrSnapshotKeys Is Nothing Then
+        For Each varDelKey In colDeletedOrSnapshotKeys
+            If Not IsUnsetKey(varDelKey) Then
+                If blnKeysAreSnapshot Then
+                    If Not dictLiveKeys.Exists(CStr(varDelKey)) Then
+                        lngDeleted = lngDeleted + objRepo.DeleteRecord(varDelKey, False)
+                    End If
+                Else
+                    lngDeleted = lngDeleted + objRepo.DeleteRecord(varDelKey, False)
+                End If
+            End If
+        Next varDelKey
+    End If
+
+    m_Conn.CommitTrans
+
+    Set dictSummary = NewTextDict()
+    dictSummary("inserted") = lngInserted
+    dictSummary("updated") = lngUpdated
+    dictSummary("deleted") = lngDeleted
+    dictSummary("unchanged") = lngUnchanged
+    dictSummary("total") = lngInserted + lngUpdated + lngDeleted
+    Set SaveAdoBatchToRepository = dictSummary
+    Exit Function
+
+BatchSyncFail:
+    Dim lngErrNum As Long
+    Dim strErrSrc As String
+    Dim strErrDesc As String
+    lngErrNum = Err.Number
+    strErrSrc = Err.Source
+    strErrDesc = Err.Description
+    On Error Resume Next
+    If Not objClone Is Nothing Then objClone.Close
+    m_Conn.RollbackTrans
+    On Error GoTo 0
+    Err.Raise lngErrNum, strErrSrc, strErrDesc
 End Function
 
 ' Returns a Collection of primary key values where the virtual selection checkbox column is True.

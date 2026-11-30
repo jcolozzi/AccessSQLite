@@ -11,189 +11,166 @@ Option Explicit
 
 ' =============================================================================
 ' clsSQLiteWebBridge
-' Access Edge Browser Control <-> JavaScript JSON bridge for AxLite.
-' Adapted from Access Designer's clsAasWebBridge:
-'   - Polls window.AxLite.bridge.peek() via RetrieveJavascriptValue (no '?' in script!)
-'   - Acknowledges processed sequence numbers via ExecuteJavascript
-'   - Splits replies > 32,000 chars into receivePart(...) chunks so oversized payloads never drop
+' AccessWebview (WebView2Loader.dll + DispCallFunc) <-> JavaScript JSON bridge
+' for AxLite.
+'   - Exposes DispatchJson() via chrome.webview.hostObjects.axlite for zero-
+'     polling, full UTF-16, unlimited-size async RPC calls from JavaScript.
+'   - Pushes VBA -> JS events via ICoreWebView2::PostWebMessageAsString.
+'   - Resolves frmWv2Surface dynamically on each call so WebView2 survives
+'     Access Subform (OFormChild) recreation on grow/maximize resizes.
 ' =============================================================================
 
-Private Const HOST_PREFIX As String = "https://msaccess/"
-Private Const PEEK_SCRIPT As String = "(window.AxLite && window.AxLite.bridge && window.AxLite.bridge.peek()) || ''"
-Private Const TIMEOUT_TEXT As String = "RetrieveJavascriptValue timed out*"
-Private Const CHUNK_CHARS As Long = 32000
+Private Const DEFAULT_VIRTUAL_HOST As String = "axlite.access.local"
+Private Const DEFAULT_ENTRY_FILE As String = "axlite/index.html"
 
-Private m_objEdge As Object
+Private m_objHost As clsAxLiteHost
+Private m_frmHost As Access.Form
+Private m_strSubformName As String
+Private m_hostHwnd As LongPtr
 Private m_blnReady As Boolean
-Private m_blnNavigating As Boolean
-Private m_dblLastSeq As Double
-Private m_lngChunkKey As Long
 
-Public Sub InitBridge(ByVal objEdge As Object)
-    Set m_objEdge = objEdge
+Public Sub InitBridge( _
+    ByVal objHost As clsAxLiteHost, _
+    ByVal frmHost As Access.Form, _
+    Optional ByVal strSubformControlName As String = "subWebView")
+
+    Set m_objHost = objHost
+    Set m_frmHost = frmHost
+    m_strSubformName = strSubformControlName
+    m_hostHwnd = 0
+    m_blnReady = False
 End Sub
 
 Public Property Get IsReady() As Boolean
-    IsReady = m_blnReady
+    IsReady = m_blnReady And (Not Me.Pane Is Nothing)
 End Property
 
-Public Sub MarkReady()
-    m_blnReady = True
-End Sub
+Public Property Get Pane() As Wv2Pane
+    Dim surf As Form_frmWv2Surface
+    Dim h As clsWv2Host
 
-Public Sub MarkNavigating()
-    m_blnNavigating = True
-    m_dblLastSeq = 0
-End Sub
+    Set surf = GetSurface()
+    If Not (surf Is Nothing) Then
+        Set Pane = surf.pane
+        If Not (Pane Is Nothing) Then Exit Property
+    End If
 
-Public Function IsAppUrl(ByVal strUrl As String) As Boolean
-    IsAppUrl = (StrComp(Left$(strUrl, Len(HOST_PREFIX)), HOST_PREFIX, vbTextCompare) = 0) Or (strUrl = "about:blank")
+    If m_hostHwnd <> 0 Then
+        Set h = GetRegisteredAccessHost(m_hostHwnd)
+        If Not (h Is Nothing) Then Set Pane = h.pane
+    End If
+End Property
+
+' Exposed to JavaScript as: await window.chrome.webview.hostObjects.axlite.Ping("hi")
+Public Function Ping(ByVal strEcho As String) As String
+    Ping = "AxLite Pong: " & strEcho
 End Function
 
-Public Sub LoadPage(ByVal strLocalHtmlPath As String)
-    Dim strMapped As String
-    m_blnReady = False
-    m_blnNavigating = False
-    m_dblLastSeq = 0
-    strMapped = ToMappedDrivePath(strLocalHtmlPath)
-    m_objEdge.Navigate HOST_PREFIX & strMapped
-End Sub
-
-Public Function PollOutbox() As Collection
-    Dim strRaw As String
-    Dim udtParsed As ParseResult
-    Dim varItem As Variant
-    Dim dblSeq As Double
-    Dim colFresh As New Collection
-
-    Set PollOutbox = colFresh
-    If Not (m_blnReady Or m_blnNavigating) Then Exit Function
-
-    On Error Resume Next
-    strRaw = Nz(m_objEdge.RetrieveJavascriptValue(PEEK_SCRIPT), vbNullString)
-    If Err.Number <> 0 Then strRaw = vbNullString
-    On Error GoTo 0
-
-    If strRaw Like TIMEOUT_TEXT And Not m_blnReady Then m_blnNavigating = False
-    If Len(strRaw) = 0 Or strRaw Like TIMEOUT_TEXT Then Exit Function
-    If Left$(strRaw, 3) <> "%5B" Then Exit Function
-
-    udtParsed = LibJSON.Parse(PercentDecodeToUtf8(strRaw), jpCodeUTF8)
-    If Not udtParsed.IsValid Then
-        ExecuteJs "AxLite.bridge.ack(Number.MAX_SAFE_INTEGER);"
+' Exposed to JavaScript as: await window.chrome.webview.hostObjects.axlite.DispatchJson(json)
+Public Function DispatchJson(ByVal strEnvelopeJson As String) As String
+    If m_objHost Is Nothing Then
+        DispatchJson = "{""id"":null,""ok"":false,""error"":{""code"":""HostClosed"",""message"":""AxLite host is closed.""}}"
         Exit Function
     End If
-    If Not IsObject(udtParsed.Value) Then Exit Function
-    If Not TypeOf udtParsed.Value Is Collection Then Exit Function
-
-    For Each varItem In udtParsed.Value
-        If IsObject(varItem) Then
-            dblSeq = Val(varItem("seq"))
-            If dblSeq > m_dblLastSeq Then
-                If IsObject(varItem("env")) Then colFresh.Add varItem("env")
-                m_dblLastSeq = dblSeq
-            End If
-        End If
-    Next varItem
+    DispatchJson = m_objHost.DispatchJson(strEnvelopeJson)
 End Function
 
-Public Sub AckOutbox()
-    ExecuteJs "AxLite.bridge.ack(" & m_dblLastSeq & ");"
-End Sub
+Public Function LoadSpa( _
+    ByVal strWebRootFolder As String, _
+    Optional ByVal strEntryFile As String = DEFAULT_ENTRY_FILE, _
+    Optional ByVal strVirtualHost As String = DEFAULT_VIRTUAL_HOST) As Boolean
 
-Public Sub SendReply(ByVal dicReply As Scripting.Dictionary)
-    SendJsonString LibJSON.Serialize(dicReply)
+    Dim surf As Form_frmWv2Surface
+    Dim p As Wv2Pane
+
+    m_blnReady = False
+    Set surf = GetSurface()
+    If surf Is Nothing Then Exit Function
+
+    m_hostHwnd = GetAccessFormCanvasHwnd(surf)
+    If Not surf.InitSpa( _
+        virtualHostName:=strVirtualHost, _
+        localFolderPath:=strWebRootFolder, _
+        entryFile:=strEntryFile, _
+        hostObject:=Me, _
+        hostObjectName:="axlite", _
+        userDataFolder:=GetAxLiteUserDataFolder()) Then
+        Exit Function
+    End If
+
+    Set p = surf.pane
+    If Not (p Is Nothing) Then
+        On Error Resume Next
+        p.Settings_PutAreDevToolsEnabled True
+        On Error GoTo 0
+    End If
+
+    surf.ResizeViewport
+    m_blnReady = True
+    LoadSpa = True
+End Function
+
+Public Sub ResizeViewport()
+    Dim surf As Form_frmWv2Surface
+    Set surf = GetSurface()
+    If Not (surf Is Nothing) Then surf.ResizeViewport
 End Sub
 
 Public Sub EmitEvent(ByVal strEventName As String, ByVal varData As Variant)
+    Dim p As Wv2Pane
     Dim dicMsg As New Scripting.Dictionary
+
+    Set p = Me.Pane
+    If p Is Nothing Then Exit Sub
+
     dicMsg("event") = strEventName
     If IsObject(varData) Then Set dicMsg("data") = varData Else dicMsg("data") = varData
-    SendReply dicMsg
-End Sub
 
-Private Sub SendJsonString(ByVal strJson As String)
-    Dim lngParts As Long
-    Dim lngPart As Long
-    Dim strKey As String
-
-    If Len(strJson) <= CHUNK_CHARS Then
-        ExecuteJs "AxLite.bridge.receive(" & strJson & ");"
-        Exit Sub
-    End If
-
-    m_lngChunkKey = m_lngChunkKey + 1
-    strKey = CStr(m_lngChunkKey)
-    lngParts = (Len(strJson) + CHUNK_CHARS - 1) \ CHUNK_CHARS
-    For lngPart = 0 To lngParts - 1
-        ExecuteJs "AxLite.bridge.receivePart(" & strKey & "," & lngPart & "," & lngParts & "," & _
-            LibJSON.Serialize(Mid$(strJson, lngPart * CHUNK_CHARS + 1, CHUNK_CHARS)) & ");"
-    Next lngPart
-End Sub
-
-Private Sub ExecuteJs(ByVal strScript As String)
     On Error Resume Next
-    m_objEdge.ExecuteJavascript strScript
+    p.View_PostWebMessageAsString LibJSON.Serialize(dicMsg)
     On Error GoTo 0
 End Sub
 
-Private Function PercentDecodeToUtf8(ByVal strText As String) As Byte()
-    Dim arrOut() As Byte
-    Dim lngCount As Long
-    Dim lngPos As Long
-    Dim lngCode As Long
-    Dim strHexPair As String
-
-    ReDim arrOut(0 To Len(strText) * 4)
-    lngPos = 1
-    Do While lngPos <= Len(strText)
-        lngCode = AscW(Mid$(strText, lngPos, 1)) And &HFFFF&
-        If lngCode = 37 And lngPos + 2 <= Len(strText) Then
-            strHexPair = Mid$(strText, lngPos + 1, 2)
-            If Not strHexPair Like "[0-9A-Fa-f][0-9A-Fa-f]" Then
-                RaiseSQLiteError sqErrInvalidArgument, "clsSQLiteWebBridge", "Malformed percent-escape in bridge outbox."
-            End If
-            arrOut(lngCount) = CByte("&H" & strHexPair)
-            lngCount = lngCount + 1
-            lngPos = lngPos + 3
-        Else
-            If lngCode >= &HD800& And lngCode <= &HDBFF& And lngPos < Len(strText) Then
-                lngCode = &H10000 + (lngCode - &HD800&) * &H400& + ((AscW(Mid$(strText, lngPos + 1, 1)) And &HFFFF&) - &HDC00&)
-                lngPos = lngPos + 1
-            End If
-            AppendUtf8ByteSeq arrOut, lngCount, lngCode
-            lngPos = lngPos + 1
-        End If
-    Loop
-    If lngCount = 0 Then
-        ReDim arrOut(0 To 0)
-        PercentDecodeToUtf8 = arrOut
-        Exit Function
-    End If
-    ReDim Preserve arrOut(0 To lngCount - 1)
-    PercentDecodeToUtf8 = arrOut
+Public Function EvalJs(ByVal strScript As String, Optional ByVal sngTimeoutSec As Single = 5!) As String
+    Dim p As Wv2Pane
+    Set p = Me.Pane
+    If p Is Nothing Then Exit Function
+    EvalJs = p.EvalSync(strScript, sngTimeoutSec)
 End Function
 
-Private Sub AppendUtf8ByteSeq(ByRef arrOut() As Byte, ByRef lngCount As Long, ByVal lngCode As Long)
-    Select Case lngCode
-        Case Is < &H80&
-            arrOut(lngCount) = lngCode
-            lngCount = lngCount + 1
-        Case Is < &H800&
-            arrOut(lngCount) = &HC0& Or (lngCode \ &H40&)
-            arrOut(lngCount + 1) = &H80& Or (lngCode And &H3F&)
-            lngCount = lngCount + 2
-        Case Is < &H10000
-            arrOut(lngCount) = &HE0& Or (lngCode \ &H1000&)
-            arrOut(lngCount + 1) = &H80& Or ((lngCode \ &H40&) And &H3F&)
-            arrOut(lngCount + 2) = &H80& Or (lngCode And &H3F&)
-            lngCount = lngCount + 3
-        Case Else
-            arrOut(lngCount) = &HF0& Or (lngCode \ &H40000)
-            arrOut(lngCount + 1) = &H80& Or ((lngCode \ &H1000&) And &H3F&)
-            arrOut(lngCount + 2) = &H80& Or ((lngCode \ &H40&) And &H3F&)
-            arrOut(lngCount + 3) = &H80& Or (lngCode And &H3F&)
-            lngCount = lngCount + 4
-    End Select
+Public Sub OpenDevTools()
+    Dim p As Wv2Pane
+    Set p = Me.Pane
+    If p Is Nothing Then Exit Sub
+    On Error Resume Next
+    p.Settings_PutAreDevToolsEnabled True
+    p.View_OpenDevToolsWindow
+    On Error GoTo 0
 End Sub
 
+Public Sub Shutdown()
+    Dim surf As Form_frmWv2Surface
+    m_blnReady = False
+    On Error Resume Next
+    Set surf = GetSurface()
+    If Not (surf Is Nothing) Then surf.ShutdownWebView
+    If Not (m_frmHost Is Nothing) Then ShutdownAccessFormWebViews m_frmHost
+    Set m_objHost = Nothing
+    Set m_frmHost = Nothing
+    m_hostHwnd = 0
+    On Error GoTo 0
+End Sub
+
+Private Function GetSurface() As Form_frmWv2Surface
+    If m_frmHost Is Nothing Then Exit Function
+    On Error Resume Next
+    Set GetSurface = m_frmHost.Controls(m_strSubformName).Form
+    On Error GoTo 0
+End Function
+
+Private Function GetAxLiteUserDataFolder() As String
+    Dim strBase As String
+    strBase = Environ$("LOCALAPPDATA")
+    If Len(strBase) = 0 Then strBase = Environ$("TEMP")
+    GetAxLiteUserDataFolder = strBase & "\AccessSQLite\AxLiteWebView2"
+End Function

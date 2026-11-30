@@ -67,6 +67,7 @@ Private Declare PtrSafe Function bd_errmsg16 Lib "sqlite3" Alias "sqlite3_errmsg
 Private Declare PtrSafe Function bd_backup_init Lib "sqlite3" Alias "sqlite3_backup_init" (ByVal ptrDestDb As LongPtr, ByVal ptrDestName As LongPtr, ByVal ptrSourceDb As LongPtr, ByVal ptrSourceName As LongPtr) As LongPtr
 Private Declare PtrSafe Function bd_backup_step Lib "sqlite3" Alias "sqlite3_backup_step" (ByVal ptrBackup As LongPtr, ByVal lngPages As Long) As Long
 Private Declare PtrSafe Function bd_backup_finish Lib "sqlite3" Alias "sqlite3_backup_finish" (ByVal ptrBackup As LongPtr) As Long
+Private Declare PtrSafe Sub bd_interrupt Lib "sqlite3" Alias "sqlite3_interrupt" (ByVal ptrDb As LongPtr)
 #Else
 Private Declare PtrSafe Function bd_libversion Lib "SQLite3_StdCall" Alias "_sqlite3_stdcall_libversion@0" () As LongPtr
 Private Declare PtrSafe Function bd_open16 Lib "SQLite3_StdCall" Alias "_sqlite3_stdcall_open16@8" (ByVal ptrFileName As LongPtr, ByRef ptrDbOut As LongPtr) As Long
@@ -116,6 +117,7 @@ Private m_FnGetAutocommit As LongPtr
 Private m_FnBusyTimeout As LongPtr
 Private m_FnExpandedSql As LongPtr
 Private m_FnSqliteFree As LongPtr
+Private m_FnInterrupt As LongPtr
 Private m_LastInitErr As String
 Private m_ZeroWideChar As Integer
 
@@ -220,6 +222,7 @@ Private Function ISQLiteDriver_InitializeDriver(Optional ByVal strLibDirectory A
             m_FnBusyTimeout = GetProcAddress(m_SqliteHandle, "sqlite3_busy_timeout")
             m_FnExpandedSql = GetProcAddress(m_SqliteHandle, "sqlite3_expanded_sql")
             m_FnSqliteFree = GetProcAddress(m_SqliteHandle, "sqlite3_free")
+            m_FnInterrupt = GetProcAddress(m_SqliteHandle, "sqlite3_interrupt")
         End If
     #End If
 
@@ -553,6 +556,15 @@ Private Function ISQLiteDriver_BackupDatabase(ByVal ptrDestDb As LongPtr, ByVal 
         ISQLiteDriver_BackupDatabase = lngStepRc
     End If
 End Function
+
+Private Sub ISQLiteDriver_InterruptDb(ByVal ptrDb As LongPtr)
+    If ptrDb = 0 Then Exit Sub
+    #If Win64 Then
+        bd_interrupt ptrDb
+    #Else
+        If m_FnInterrupt <> 0 Then CallCdeclVoid1 m_FnInterrupt, ptrDb
+    #End If
+End Sub
 
 Private Function ExecInternalSql(ByVal ptrDb As LongPtr, ByVal strSql As String) As Long
     Dim ptrStmt As LongPtr

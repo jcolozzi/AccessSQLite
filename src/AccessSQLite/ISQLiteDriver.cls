@@ -154,3 +154,6 @@ Public Function BackupDatabase( _
     ByVal strSourceSchema As String) As Long
 End Function
 
+Public Sub InterruptDb(ByVal ptrDb As LongPtr)
+End Sub
+

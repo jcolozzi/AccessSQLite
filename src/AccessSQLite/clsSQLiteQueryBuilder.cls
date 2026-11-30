@@ -250,6 +250,76 @@ Public Function WhereContains(ByVal strCol As String, ByVal strSearchText As Str
     Set WhereContains = Me
 End Function
 
+' JSON1 extension filter: json_extract("col", ?) <op> ?
+Public Function WhereJsonExtract( _
+    ByVal strCol As String, _
+    ByVal strJsonPath As String, _
+    ByVal strOperator As String, _
+    ByVal varVal As Variant) As clsSQLiteQueryBuilder
+
+    Dim strOp As String
+    strOp = UCase$(Trim$(strOperator))
+    Select Case strOp
+        Case "=", "<>", "!=", "<", "<=", ">", ">=", "LIKE", "NOT LIKE", "GLOB"
+            m_WhereClauses.Add "json_extract(" & QuoteSQLiteIdent(strCol) & ", ?) " & strOp & " ?"
+            m_WhereParams.Add strJsonPath
+            m_WhereParams.Add varVal
+        Case "IS NULL"
+            m_WhereClauses.Add "json_extract(" & QuoteSQLiteIdent(strCol) & ", ?) IS NULL"
+            m_WhereParams.Add strJsonPath
+        Case "IS NOT NULL"
+            m_WhereClauses.Add "json_extract(" & QuoteSQLiteIdent(strCol) & ", ?) IS NOT NULL"
+            m_WhereParams.Add strJsonPath
+        Case Else
+            RaiseSQLiteError sqErrInvalidArgument, "clsSQLiteQueryBuilder.WhereJsonExtract", _
+                "Unsupported SQL comparison operator: " & strOperator
+    End Select
+    Set WhereJsonExtract = Me
+End Function
+
+' JSON1 array membership filter: EXISTS (SELECT 1 FROM json_each("col") WHERE value = ?)
+Public Function WhereJsonArrayContains( _
+    ByVal strCol As String, _
+    ByVal varVal As Variant) As clsSQLiteQueryBuilder
+
+    m_WhereClauses.Add "EXISTS (SELECT 1 FROM json_each(" & QuoteSQLiteIdent(strCol) & ") WHERE value = ?)"
+    m_WhereParams.Add varVal
+    Set WhereJsonArrayContains = Me
+End Function
+
+' FTS5 full-text search predicate: "<keyCol>" IN (SELECT rowid FROM "<ftsTable>" WHERE "<ftsTable>" MATCH ?)
+Public Function WhereFtsMatch( _
+    ByVal strFtsTable As String, _
+    ByVal strMatchQuery As String, _
+    Optional ByVal strKeyCol As String = "rowid") As clsSQLiteQueryBuilder
+
+    Dim strQuotedFts As String
+    Dim strKeyExpr As String
+
+    strQuotedFts = QuoteSQLiteIdent(strFtsTable)
+    If StrComp(Trim$(strKeyCol), "rowid", vbTextCompare) = 0 Then
+        strKeyExpr = "rowid"
+    Else
+        strKeyExpr = QuoteSQLiteIdent(strKeyCol)
+    End If
+
+    m_WhereClauses.Add strKeyExpr & " IN (SELECT rowid FROM " & strQuotedFts & " WHERE " & strQuotedFts & " MATCH ?)"
+    m_WhereParams.Add strMatchQuery
+    Set WhereFtsMatch = Me
+End Function
+
+' Orders rows by a JSON1 extracted scalar value.
+Public Function OrderByJsonExtract( _
+    ByVal strCol As String, _
+    ByVal strJsonPath As String, _
+    Optional ByVal blnDescending As Boolean = False) As clsSQLiteQueryBuilder
+
+    Dim strSafePath As String
+    strSafePath = Replace(strJsonPath, "'", "''")
+    m_OrderByItems.Add "json_extract(" & QuoteSQLiteIdent(strCol) & ", '" & strSafePath & "')" & IIf(blnDescending, " DESC", " ASC")
+    Set OrderByJsonExtract = Me
+End Function
+
 Public Function WhereNull(ByVal strCol As String) As clsSQLiteQueryBuilder
     m_WhereClauses.Add QuoteSQLiteIdent(strCol) & " IS NULL"
     Set WhereNull = Me
@@ -479,6 +549,12 @@ Public Function FirstRowRaw() As Scripting.Dictionary
     Set colRows = m_Conn.QueryParams(ToSql(), BoundParameters(True), True, m_TableMap)
     m_LimitCount = lngSavedLimit
     If colRows.Count > 0 Then Set FirstRowRaw = colRows(1)
+End Function
+
+' Materializes this query as a DAO-familiar clsSQLiteRecordset (editable if bound to a single table).
+Public Function ToSqliteRecordset() As clsSQLiteRecordset
+    EnsureConn
+    Set ToSqliteRecordset = m_Conn.OpenRecordset(ToSql(), BoundParameters(True), m_TableName)
 End Function
 
 Public Function ToEntities(ByVal objPrototype As ISQLiteEntity) As Collection

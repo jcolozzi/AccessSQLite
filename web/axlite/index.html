@@ -34,6 +34,48 @@
         </div>
     </div>
 
+    <!-- Access <-> SQLite Import / Export Modal -->
+    <div id="ss-access-modal" class="ss-modal-backdrop" hidden>
+        <div class="ss-modal ss-modal-wide" role="dialog" aria-modal="true" aria-labelledby="ss-acc-title">
+            <h3 id="ss-acc-title">Access &harr; SQLite Table Bridge</h3>
+            <div class="ss-acc-grid">
+                <div class="ss-acc-card">
+                    <h4>Import Access Table &rarr; SQLite</h4>
+                    <div class="ss-field">
+                        <label for="ss-acc-src">Source Access Table</label>
+                        <select id="ss-acc-src" class="ss-select" style="width:100%"></select>
+                    </div>
+                    <div class="ss-field">
+                        <label for="ss-acc-dst-sq">Target SQLite Table Name</label>
+                        <input id="ss-acc-dst-sq" class="ss-input" type="text" placeholder="Same as Access table">
+                    </div>
+                    <div class="ss-field">
+                        <label><input id="ss-acc-imp-ov" type="checkbox" checked> Overwrite target SQLite table if exists</label>
+                    </div>
+                    <button id="ss-acc-do-import" type="button" class="ss-btn ss-btn-primary">Import to SQLite</button>
+                </div>
+                <div class="ss-acc-card">
+                    <h4>Export SQLite Query/Table &rarr; Access</h4>
+                    <div class="ss-field">
+                        <label for="ss-acc-src-sq">Source SQLite Table or SELECT SQL</label>
+                        <input id="ss-acc-src-sq" class="ss-input" type="text" placeholder="Table name or SELECT ...">
+                    </div>
+                    <div class="ss-field">
+                        <label for="ss-acc-dst-ac">Target Access Table Name</label>
+                        <input id="ss-acc-dst-ac" class="ss-input" type="text" placeholder="e.g. tblExportedFromSQLite">
+                    </div>
+                    <div class="ss-field">
+                        <label><input id="ss-acc-exp-ov" type="checkbox" checked> Overwrite Access table if exists</label>
+                    </div>
+                    <button id="ss-acc-do-export" type="button" class="ss-btn ss-btn-primary">Export to Access</button>
+                </div>
+            </div>
+            <div class="ss-modal-actions">
+                <button id="ss-acc-close" type="button" class="ss-btn">Close</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Load bridge first so VBA polling connects immediately; Monaco AMD loader comes before axlite.js -->
     <script src="bridge.js"></script>
     <script src="../vendor/monaco/vs/loader.js"></script>

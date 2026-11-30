@@ -113,6 +113,7 @@ Public Enum SQLiteErrorNumber
     sqErrMigration = vbObjectError + 2107
     sqErrInvalidArgument = vbObjectError + 2108
     sqErrBridge = vbObjectError + 2109
+    sqErrConcurrency = vbObjectError + 2110
 End Enum
 
 Private Const CP_UTF8 As Long = 65001
@@ -163,6 +164,9 @@ Private Declare PtrSafe Function QueryPerformanceCounter Lib "kernel32" ( _
 
 Private Declare PtrSafe Function QueryPerformanceFrequency Lib "kernel32" ( _
     ByRef curFrequency As Currency) As Long
+
+Private Declare PtrSafe Sub KernelSleep Lib "kernel32" Alias "Sleep" ( _
+    ByVal dwMilliseconds As Long)
 
 Private m_PerfFreq As Currency
 
@@ -613,3 +617,21 @@ Public Function SaveAllVbaModules() As Long
     On Error GoTo 0
     SaveAllVbaModules = lngSaved
 End Function
+
+' Exponential backoff with random jitter for SMB SQLITE_BUSY / SQLITE_LOCKED retries.
+Public Sub SleepWithJitter(ByVal lngBaseMs As Long, ByVal lngAttempt As Long)
+    Dim lngDelay As Long
+    Dim lngJitter As Long
+    Dim lngCap As Long
+
+    If lngBaseMs <= 0 Then lngBaseMs = 25
+    If lngAttempt < 1 Then lngAttempt = 1
+    lngCap = lngBaseMs * (2 ^ (lngAttempt - 1))
+    If lngCap > 2000 Then lngCap = 2000
+    Randomize
+    lngJitter = Int(Rnd * (lngCap \ 2 + 1))
+    lngDelay = (lngCap \ 2) + lngJitter
+    If lngDelay < 5 Then lngDelay = 5
+    KernelSleep lngDelay
+    DoEvents
+End Sub

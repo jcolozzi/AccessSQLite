@@ -9,7 +9,7 @@ Attribute VB_Customizable = False
 Option Compare Database
 Option Explicit
 
-' Thin Edge Browser Control host form forwarding events to clsAxLiteHost.
+' Thin AccessWebview host form forwarding lifecycle and resize events to clsAxLiteHost.
 
 Private m_objHost As clsAxLiteHost
 Private m_strHostKey As String
@@ -18,8 +18,16 @@ Public Sub StartAxLiteWindow(ByVal strHostKey As String, Optional ByVal strSqlit
     If Not m_objHost Is Nothing Then Exit Sub
     m_strHostKey = strHostKey
     Set m_objHost = New clsAxLiteHost
-    m_objHost.StartHost Me, Me.ctlWebHost, strSqlitePath
+    m_objHost.StartHost Me, strSqlitePath
 End Sub
+
+Public Property Get ActivePane() As Wv2Pane
+    If Not m_objHost Is Nothing Then Set ActivePane = m_objHost.Pane
+End Property
+
+Public Property Get AxLiteHost() As clsAxLiteHost
+    Set AxLiteHost = m_objHost
+End Property
 
 Private Sub Form_Load()
     If g_OpeningAxLiteViaFactory Then Exit Sub
@@ -38,13 +46,22 @@ Private Sub Form_Resize()
     lngWidth = Me.InsideWidth
     lngHeight = Me.InsideHeight
     If lngWidth <= 0 Or lngHeight <= 0 Then Exit Sub
-    If lngHeight > Me.Section(acDetail).Height Then Me.Section(acDetail).Height = lngHeight
-    Me.ctlWebHost.Top = 0
-    Me.ctlWebHost.Left = 0
-    Me.ctlWebHost.Width = lngWidth
-    Me.ctlWebHost.Height = lngHeight
-    Me.Width = lngWidth
-    Me.Section(acDetail).Height = lngHeight
+
+    If lngWidth > Me.Width Then Me.Width = lngWidth
+    Me.subWebView.Left = 0
+    Me.subWebView.Top = 0
+    Me.subWebView.Width = lngWidth
+    If lngWidth < Me.Width Then Me.Width = lngWidth
+
+    If lngHeight > Me.Section(acDetail).Height Then
+        Me.Section(acDetail).Height = lngHeight
+        Me.subWebView.Height = lngHeight
+    Else
+        Me.subWebView.Height = lngHeight
+        Me.Section(acDetail).Height = lngHeight
+    End If
+
+    If Not m_objHost Is Nothing Then m_objHost.OnResize
     On Error GoTo 0
 End Sub
 
@@ -53,20 +70,15 @@ Private Sub Form_Timer()
 End Sub
 
 Private Sub Form_Unload(Cancel As Integer)
+    On Error Resume Next
     If Not m_objHost Is Nothing Then
         m_objHost.ShutdownHost
         Set m_objHost = Nothing
     End If
+    ShutdownAccessFormWebViews Me
+    On Error GoTo 0
 End Sub
 
 Private Sub Form_Close()
     If Len(m_strHostKey) > 0 Then ReleaseAxLiteWindow m_strHostKey
-End Sub
-
-Private Sub ctlWebHost_BeforeNavigate(Cancel As Integer, URL As String)
-    If Not m_objHost Is Nothing Then m_objHost.OnBeforeNavigate Cancel, URL
-End Sub
-
-Private Sub ctlWebHost_DocumentComplete(URL As Variant)
-    If Not m_objHost Is Nothing Then m_objHost.OnDocumentComplete
 End Sub

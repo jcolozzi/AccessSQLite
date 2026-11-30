@@ -153,9 +153,23 @@ End Function
 Public Function SaveFromAdoRow( _
     ByVal objAdoRs As Object, _
     Optional ByVal blnDirtyOnly As Boolean = True, _
-    Optional ByVal strExcludeColumn As String = "IsSelected") As Variant
+    Optional ByVal strExcludeColumn As String = "IsSelected", _
+    Optional ByVal strConcurrencyCol As String = vbNullString) As Variant
 
-    SaveFromAdoRow = m_Conn.NewAdoBridge().SaveAdoRowToRepository(objAdoRs, Me, blnDirtyOnly, strExcludeColumn)
+    SaveFromAdoRow = m_Conn.NewAdoBridge().SaveAdoRowToRepository(objAdoRs, Me, blnDirtyOnly, strExcludeColumn, strConcurrencyCol)
+End Function
+
+' Persists all inserted, updated, and deleted rows from a disconnected ADODB.Recordset in a single SQLite transaction.
+Public Function SaveFromAdoBatch( _
+    ByVal objAdoRs As Object, _
+    Optional ByVal colDeletedOrSnapshotKeys As Collection = Nothing, _
+    Optional ByVal blnKeysAreSnapshot As Boolean = False, _
+    Optional ByVal blnDirtyOnly As Boolean = True, _
+    Optional ByVal strExcludeColumn As String = "IsSelected", _
+    Optional ByVal strConcurrencyCol As String = vbNullString) As Scripting.Dictionary
+
+    Set SaveFromAdoBatch = m_Conn.NewAdoBridge().SaveAdoBatchToRepository( _
+        objAdoRs, Me, colDeletedOrSnapshotKeys, blnKeysAreSnapshot, blnDirtyOnly, strExcludeColumn, strConcurrencyCol)
 End Function
 
 ' Inserts a new row and returns its primary key (generated ROWID/AutoIncrement or explicit PK).
@@ -260,12 +274,76 @@ BatchFail:
     Err.Raise lngErrNum, strErrSrc, strErrDesc
 End Function
 
+' Bulk-inserts a Collection of Scripting.Dictionary records atomically and returns a Collection of generated PKs.
+Public Function InsertManyWithIds(ByVal colRecords As Collection) As Collection
+    Dim colIds As New Collection
+    Dim dictItem As Scripting.Dictionary
+
+    If colRecords Is Nothing Or colRecords.Count = 0 Then
+        Set InsertManyWithIds = colIds
+        Exit Function
+    End If
+
+    m_Conn.BeginTrans
+    On Error GoTo BatchIdsFail
+    For Each dictItem In colRecords
+        colIds.Add InsertRecord(dictItem, False)
+    Next dictItem
+    m_Conn.CommitTrans
+    Set InsertManyWithIds = colIds
+    Exit Function
+
+BatchIdsFail:
+    Dim lngErrNum As Long
+    Dim strErrSrc As String
+    Dim strErrDesc As String
+    lngErrNum = Err.Number
+    strErrSrc = Err.Source
+    strErrDesc = Err.Description
+    m_Conn.RollbackTrans
+    Err.Raise lngErrNum, strErrSrc, strErrDesc
+End Function
+
+' Bulk-upserts a Collection of Scripting.Dictionary records atomically inside a single transaction/savepoint.
+Public Function UpsertMany( _
+    ByVal strConflictColumnsCsv As String, _
+    ByVal colRecords As Collection) As Long
+
+    Dim dictItem As Scripting.Dictionary
+    Dim lngCount As Long
+
+    If colRecords Is Nothing Or colRecords.Count = 0 Then Exit Function
+
+    m_Conn.BeginTrans
+    On Error GoTo UpsertManyFail
+    For Each dictItem In colRecords
+        UpsertRecord strConflictColumnsCsv, dictItem
+        lngCount = lngCount + 1
+    Next dictItem
+    m_Conn.CommitTrans
+    UpsertMany = lngCount
+    Exit Function
+
+UpsertManyFail:
+    Dim lngErrNum As Long
+    Dim strErrSrc As String
+    Dim strErrDesc As String
+    lngErrNum = Err.Number
+    strErrSrc = Err.Source
+    strErrDesc = Err.Description
+    m_Conn.RollbackTrans
+    Err.Raise lngErrNum, strErrSrc, strErrDesc
+End Function
+
 ' Updates a record by primary key; when blnDirtyOnly=True, diffs against stored values first.
+' Optional strConcurrencyCol + varExpectedConcurrencyVal enforces optimistic concurrency (raises sqErrConcurrency on mismatch).
 Public Function UpdateRecord( _
     ByVal varId As Variant, _
     ByVal dictValues As Scripting.Dictionary, _
     Optional ByVal blnDirtyOnly As Boolean = False, _
-    Optional ByVal blnEnforceClientEditable As Boolean = False) As Long
+    Optional ByVal blnEnforceClientEditable As Boolean = False, _
+    Optional ByVal strConcurrencyCol As String = vbNullString, _
+    Optional ByVal varExpectedConcurrencyVal As Variant) As Long
 
     Dim dictWork As Scripting.Dictionary
     Dim dictClean As Scripting.Dictionary
@@ -274,6 +352,8 @@ Public Function UpdateRecord( _
     Dim strSetSql As String
     Dim colParams As Collection
     Dim varKey As Variant
+    Dim strConcCol As String
+    Dim strWhereSql As String
 
     If dictValues Is Nothing Or dictValues.Count = 0 Then Exit Function
 
@@ -283,14 +363,27 @@ Public Function UpdateRecord( _
     End If
     If dictWork.Count = 0 Then Exit Function
 
+    strConcCol = Trim$(strConcurrencyCol)
     Set dictClean = m_Map.ValidateAndCoerce(dictWork, False, blnEnforceClientEditable)
 
-    If blnDirtyOnly Then
+    If blnDirtyOnly Or Len(strConcCol) > 0 Then
         Set dictStored = FindByIdRaw(varId, True)
         If dictStored Is Nothing Then
             RaiseSQLiteError sqErrNotFound, "clsSQLiteRepository.UpdateRecord", _
                 m_Map.TableName & " record with " & m_Map.PrimaryKeyColumn & " = " & CStr(Nz(varId, "NULL")) & " was not found."
         End If
+        If Len(strConcCol) > 0 Then
+            If Not IsMissing(varExpectedConcurrencyVal) Then
+                If Not ConcurrencyTokensEqual(dictStored(strConcCol), m_Map.CoerceColumnValue(strConcCol, varExpectedConcurrencyVal)) Then
+                    RaiseSQLiteError sqErrConcurrency, "clsSQLiteRepository.UpdateRecord", _
+                        "Optimistic concurrency conflict on " & m_Map.TableName & " (" & m_Map.PrimaryKeyColumn & "=" & _
+                        CStr(Nz(varId, "NULL")) & "): column '" & strConcCol & "' was modified by another user."
+                End If
+            End If
+        End If
+    End If
+
+    If blnDirtyOnly Then
         Set dictEffective = m_Map.DiffChangedColumns(dictClean, dictStored)
         If dictEffective.Count = 0 Then Exit Function
     Else
@@ -307,13 +400,27 @@ Public Function UpdateRecord( _
         strSetSql = strSetSql & QuoteSQLiteIdent(CStr(varKey)) & " = ?"
         colParams.Add dictEffective(varKey)
     Next varKey
+
+    strWhereSql = QuoteSQLiteIdent(m_Map.PrimaryKeyColumn) & " = ?"
     colParams.Add m_Map.CoerceColumnValue(m_Map.PrimaryKeyColumn, varId)
 
     UpdateRecord = m_Conn.ExecuteParams( _
         "UPDATE " & QuoteSQLiteIdent(m_Map.TableName) & _
         " SET " & strSetSql & _
-        " WHERE " & QuoteSQLiteIdent(m_Map.PrimaryKeyColumn) & " = ?;", _
+        " WHERE " & strWhereSql & ";", _
         colParams)
+End Function
+
+Private Function ConcurrencyTokensEqual(ByVal varA As Variant, ByVal varB As Variant) As Boolean
+    If IsNull(varA) And IsNull(varB) Then
+        ConcurrencyTokensEqual = True
+    ElseIf IsNull(varA) Or IsNull(varB) Then
+        ConcurrencyTokensEqual = False
+    ElseIf VarType(varA) = vbDate And VarType(varB) = vbDate Then
+        ConcurrencyTokensEqual = (Abs(CDbl(CDate(varA)) - CDbl(CDate(varB))) < 0.00001)
+    Else
+        ConcurrencyTokensEqual = (StrComp(CStr(varA), CStr(varB), vbBinaryCompare) = 0)
+    End If
 End Function
 
 ' Atomic SQLite UPSERT: INSERT ... ON CONFLICT (cols) DO UPDATE SET ...

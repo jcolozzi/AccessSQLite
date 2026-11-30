@@ -18,6 +18,9 @@ Option Explicit
 
 Private Const MAX_STMT_CACHE_SIZE As Long = 128
 Private Const DEFAULT_BUSY_TIMEOUT_MS As Long = 5000
+Private Const DEFAULT_BUSY_RETRY_ATTEMPTS As Long = 4
+Private Const DEFAULT_BUSY_RETRY_BASE_MS As Long = 25
+Private Const MAX_PROFILER_LOG_SIZE As Long = 500
 
 Private m_Driver As ISQLiteDriver
 Private m_DbHandle As LongPtr
@@ -25,6 +28,8 @@ Private m_FilePath As String
 Private m_DateStorage As SQLiteDateStorage
 Private m_ActiveProfile As SQLitePragmaProfile
 Private m_BusyTimeoutMs As Long
+Private m_BusyRetryMax As Long
+Private m_BusyRetryBaseMs As Long
 Private m_CacheEnabled As Boolean
 Private m_TxDepth As Long
 
@@ -33,15 +38,21 @@ Private m_TableMaps As Scripting.Dictionary
 Private m_Repos As Scripting.Dictionary
 Private m_TraceLog As Collection
 Private m_QueryCount As Long
+Private m_ProfilingEnabled As Boolean
+Private m_SlowThresholdMs As Double
+Private m_QueryLog As Collection
 
 Private Sub Class_Initialize()
     m_DateStorage = sqDateIso8601
     m_BusyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS
+    m_BusyRetryMax = DEFAULT_BUSY_RETRY_ATTEMPTS
+    m_BusyRetryBaseMs = DEFAULT_BUSY_RETRY_BASE_MS
     m_CacheEnabled = True
     Set m_StmtCache = New Scripting.Dictionary
     m_StmtCache.CompareMode = BinaryCompare
     Set m_TableMaps = NewTextDict()
     Set m_Repos = NewTextDict()
+    Set m_QueryLog = New Collection
 End Sub
 
 Private Sub Class_Terminate()
@@ -122,6 +133,76 @@ Public Property Get TotalChangesCount() As Long
     EnsureOpen
     TotalChangesCount = m_Driver.GetTotalChanges(m_DbHandle)
 End Property
+
+Public Property Get BusyRetryMaxAttempts() As Long
+    BusyRetryMaxAttempts = m_BusyRetryMax
+End Property
+
+Public Property Let BusyRetryMaxAttempts(ByVal lngAttempts As Long)
+    If lngAttempts < 0 Then lngAttempts = 0
+    m_BusyRetryMax = lngAttempts
+End Property
+
+Public Property Get BusyRetryBaseMs() As Long
+    BusyRetryBaseMs = m_BusyRetryBaseMs
+End Property
+
+Public Property Let BusyRetryBaseMs(ByVal lngBaseMs As Long)
+    If lngBaseMs < 5 Then lngBaseMs = 5
+    m_BusyRetryBaseMs = lngBaseMs
+End Property
+
+Public Property Get QueryProfilingEnabled() As Boolean
+    QueryProfilingEnabled = m_ProfilingEnabled
+End Property
+
+Public Property Let QueryProfilingEnabled(ByVal blnEnabled As Boolean)
+    m_ProfilingEnabled = blnEnabled
+End Property
+
+Public Property Get SlowQueryThresholdMs() As Double
+    SlowQueryThresholdMs = m_SlowThresholdMs
+End Property
+
+Public Property Let SlowQueryThresholdMs(ByVal dblMs As Double)
+    m_SlowThresholdMs = dblMs
+End Property
+
+Public Property Get QueryLog() As Collection
+    Set QueryLog = m_QueryLog
+End Property
+
+Public Sub ClearQueryLog()
+    Set m_QueryLog = New Collection
+End Sub
+
+Public Function GetQueryStats() As Scripting.Dictionary
+    Dim dictStats As Scripting.Dictionary
+    Dim dictEntry As Scripting.Dictionary
+    Dim dblTotal As Double
+    Dim dblMax As Double
+    Dim dblMs As Double
+    Dim lngSlow As Long
+
+    Set dictStats = NewTextDict()
+    For Each dictEntry In m_QueryLog
+        dblMs = CDbl(dictEntry("elapsedMs"))
+        dblTotal = dblTotal + dblMs
+        If dblMs > dblMax Then dblMax = dblMs
+        If CBool(dictEntry("isSlow")) Then lngSlow = lngSlow + 1
+    Next dictEntry
+
+    dictStats("count") = m_QueryLog.Count
+    dictStats("totalMs") = Round(dblTotal, 3)
+    dictStats("avgMs") = IIf(m_QueryLog.Count > 0, Round(dblTotal / m_QueryLog.Count, 3), 0#)
+    dictStats("maxMs") = Round(dblMax, 3)
+    dictStats("slowCount") = lngSlow
+    Set GetQueryStats = dictStats
+End Function
+
+Public Sub InterruptQuery()
+    If IsOpen Then m_Driver.InterruptDb m_DbHandle
+End Sub
 
 ' Opens a file-backed or :memory: SQLite database with automatic driver & pragma profile selection.
 Public Sub OpenConnection( _
@@ -293,14 +374,19 @@ Public Function ExecuteParams(ByVal strSql As String, ByVal varParamList As Vari
     Dim objStmt As clsSQLiteStatement
     Dim curStart As Currency
     Dim strTraceSql As String
+    Dim lngAttempt As Long
+    Dim lngLastRc As Long
 
     EnsureOpen
     curStart = StartPerfTimer()
+    lngAttempt = 0
+
+RetryExec:
     Set objStmt = PrepareStatement(strSql, True)
 
     On Error GoTo ExecFail
     objStmt.BindFlexibleParams varParamList
-    If Not m_TraceLog Is Nothing Then strTraceSql = objStmt.ExpandedSql
+    If Not m_TraceLog Is Nothing Or m_ProfilingEnabled Then strTraceSql = objStmt.ExpandedSql
 
     Do While objStmt.StepOnce() = sqRow
         ' Consume any rows if caller passed a RETURNING/PRAGMA statement to ExecuteSql.
@@ -321,9 +407,16 @@ ExecFail:
     lngErrNum = Err.Number
     strErrSrc = Err.Source
     strErrDesc = Err.Description
+    lngLastRc = m_Driver.GetErrCode(m_DbHandle)
     If Not objStmt Is Nothing Then
         objStmt.ResetForReuse
         If Not objStmt.IsCached Then objStmt.FinalizeStatement
+        Set objStmt = Nothing
+    End If
+    If (lngLastRc = sqBusy Or lngLastRc = sqLocked) And lngAttempt < m_BusyRetryMax Then
+        lngAttempt = lngAttempt + 1
+        SleepWithJitter m_BusyRetryBaseMs, lngAttempt
+        Resume RetryExec
     End If
     Err.Raise lngErrNum, strErrSrc, strErrDesc
 End Function
@@ -742,6 +835,19 @@ Public Function QueryAdoParams( _
     RecordTrace "ADO: " & strSql, curStart
 End Function
 
+' Opens a DAO-familiar cursor (clsSQLiteRecordset) over a SQLite table or parameterized SELECT query.
+Public Function OpenRecordset( _
+    ByVal strTableOrSql As String, _
+    Optional ByVal varParams As Variant, _
+    Optional ByVal strEditableTableName As String = vbNullString) As clsSQLiteRecordset
+
+    Dim objRs As clsSQLiteRecordset
+    EnsureOpen
+    Set objRs = New clsSQLiteRecordset
+    objRs.OpenFromSql Me, strTableOrSql, varParams, strEditableTableName
+    Set OpenRecordset = objRs
+End Function
+
 ' =============================================================================
 ' Internal Helpers
 ' =============================================================================
@@ -843,10 +949,29 @@ End Function
 Private Sub RecordTrace(ByVal strSql As String, ByVal curStart As Currency)
     Dim dblMs As Double
     Dim strOneLine As String
-    If m_TraceLog Is Nothing Then Exit Sub
+    Dim dictLog As Scripting.Dictionary
+    Dim blnSlow As Boolean
+
+    If m_TraceLog Is Nothing And Not m_ProfilingEnabled Then Exit Sub
     dblMs = ElapsedPerfMs(curStart)
     strOneLine = Replace(Replace(strSql, vbCrLf, " "), vbLf, " ")
-    m_TraceLog.Add Format$(dblMs, "0.00") & " ms | " & Left$(strOneLine, 220)
+
+    If Not m_TraceLog Is Nothing Then
+        m_TraceLog.Add Format$(dblMs, "0.00") & " ms | " & Left$(strOneLine, 220)
+    End If
+
+    If m_ProfilingEnabled Then
+        blnSlow = (m_SlowThresholdMs > 0# And dblMs >= m_SlowThresholdMs)
+        If m_SlowThresholdMs <= 0# Or blnSlow Then
+            If m_QueryLog.Count >= MAX_PROFILER_LOG_SIZE Then m_QueryLog.Remove 1
+            Set dictLog = NewTextDict()
+            dictLog("sql") = Left$(strOneLine, 400)
+            dictLog("elapsedMs") = Round(dblMs, 3)
+            dictLog("isSlow") = blnSlow
+            dictLog("timestamp") = UtcNowIsoString()
+            m_QueryLog.Add dictLog
+        End If
+    End If
 End Sub
 
 Private Sub EnsureOpen()

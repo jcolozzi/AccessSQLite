@@ -71,18 +71,26 @@
             this.#host = hostProxy;
             this.#onReceive = onReceive;
 
-            const webview = window.chrome && window.chrome.webview;
-            if (webview && typeof webview.addEventListener === 'function') {
-                webview.addEventListener('message', (ev) => {
-                    try {
-                        const payload = (typeof ev.data === 'string') ? JSON.parse(ev.data) : ev.data;
-                        if (payload && typeof payload === 'object') {
-                            this.#onReceive(payload);
-                        }
-                    } catch (err) {
-                        console.error('WebView2 message parse error:', err);
+            if (typeof hostProxy.onMessage === 'function') {
+                hostProxy.onMessage((payload) => {
+                    if (payload && typeof payload === 'object') {
+                        this.#onReceive(payload);
                     }
                 });
+            } else {
+                const webview = window.chrome && window.chrome.webview;
+                if (webview && typeof webview.addEventListener === 'function') {
+                    webview.addEventListener('message', (ev) => {
+                        try {
+                            const payload = (typeof ev.data === 'string') ? JSON.parse(ev.data) : ev.data;
+                            if (payload && typeof payload === 'object') {
+                                this.#onReceive(payload);
+                            }
+                        } catch (err) {
+                            console.error('WebView2 message parse error:', err);
+                        }
+                    });
+                }
             }
         }
 
@@ -224,9 +232,11 @@
     });
 
     const events = new EventBus();
-    const wv2Host = window.chrome && window.chrome.webview && window.chrome.webview.hostObjects
-        ? window.chrome.webview.hostObjects.axlite
-        : null;
+    const wv2Host = (/** @type {any} */ (window).axlite?.isAccess
+        ? /** @type {any} */ (window).axlite
+        : (window.chrome && window.chrome.webview && window.chrome.webview.hostObjects
+            ? window.chrome.webview.hostObjects.axlite
+            : null));
 
     let bridge;
     if (wv2Host) {

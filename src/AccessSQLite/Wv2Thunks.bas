@@ -4,6 +4,8 @@ Attribute VB_Name = "Wv2Thunks"
 '
 '   N-4 ____:
 '     - HandlerKind _ HK_ResponseGetContent = 13 .
+    HK_AddScriptCompleted = 14      ' ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler
+    HK_CallDevToolsProtocolMethodCompleted = 15 ' ICoreWebView2CallDevToolsProtocolMethodCompletedHandler
 '       *1 ___________* = HK_ExecuteScriptCompleted .
 '       (__________. CallbackId __________)
 '     - m_iidTable ______ HK_ResponseGetContent .
@@ -682,7 +684,7 @@ Private m_handlers(0 To SLOT_COUNT - 1) As ComCallbackHandler
 '   Thunks_Init ____ InitIIDTable __________.
 '   _______ HandlerKind ____ (HK_None = 0 ? HK_ResponseGetContent = 13).
 '   HK_None _________ (____________, ___ 0 ___).
-Private m_iidTable(HK_None To HK_ResponseGetContent) As GUID
+Private m_iidTable(HK_None To HK_CallDevToolsProtocolMethodCompleted) As GUID
 
 ' --- IID_IUnknown (Win32 __, Thunks_Init ____) ---
 '   {00000000-0000-0000-C000-000000000046}. Handler_QueryInterface .
@@ -2519,6 +2521,14 @@ Private Sub InitIIDTable()
     '   __: WebView2.h _ MIDL_INTERFACE .
     FillGUID m_iidTable(HK_ResponseGetContent), _
              "875738e1-9fa2-40e3-8b74-2e8972dd6fe7"
+
+    ' ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler
+    FillGUID m_iidTable(HK_AddScriptCompleted), _
+             "b99369f3-9b11-47b5-bc6f-8e7895fcea17"
+
+    ' ICoreWebView2CallDevToolsProtocolMethodCompletedHandler
+    FillGUID m_iidTable(HK_CallDevToolsProtocolMethodCompleted), _
+             "5c4889f0-5ef6-4c5a-952c-d8f1b92d0574"
 End Sub
 
 

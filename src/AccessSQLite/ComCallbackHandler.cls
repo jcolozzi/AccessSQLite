@@ -105,6 +105,28 @@ Public Function Handler_Invoke( _
                 m_owner.OnExecuteScriptCompleted m_callbackId, errorCode3, resultStr
             End If
 
+        Case HK_AddScriptCompleted
+            Dim errorCode5 As Long
+            errorCode5 = LongPtrLowDword(arg1)
+            Dim scriptIdStr As String
+            If arg2 <> 0 Then
+                scriptIdStr = PtrToString(arg2)
+            End If
+            If Not (m_owner Is Nothing) Then
+                m_owner.OnAddScriptCompleted m_callbackId, errorCode5, scriptIdStr
+            End If
+
+        Case HK_CallDevToolsProtocolMethodCompleted
+            Dim errorCode6 As Long
+            errorCode6 = LongPtrLowDword(arg1)
+            Dim cdpResultStr As String
+            If arg2 <> 0 Then
+                cdpResultStr = PtrToString(arg2)
+            End If
+            If Not (m_owner Is Nothing) Then
+                m_owner.OnDevToolsProtocolCompleted m_callbackId, errorCode6, cdpResultStr
+            End If
+
         Case Else
             Debug.Print "ComCallbackHandler.Invoke[unknown kind=" & m_kind & "]"
     End Select

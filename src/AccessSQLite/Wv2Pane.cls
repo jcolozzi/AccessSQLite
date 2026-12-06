@@ -847,6 +847,8 @@ Option Explicit
 ' Supports both 64-bit (x64) and 32-bit (x86) VBA7 Office hosts
 Public Event ExecuteScriptResult(ByVal callbackId As Long, ByVal errorCode As Long, ByVal resultJson As String)
 Public Event WebMessageReceived(ByVal messageText As String, ByVal messageJson As String)
+Public Event AddScriptCompleted(ByVal callbackId As Long, ByVal errorCode As Long, ByVal scriptId As String)
+Public Event DevToolsProtocolResult(ByVal callbackId As Long, ByVal errorCode As Long, ByVal resultJson As String)
 
 ' --- N-1: _________ ---
 '   *Timer _____* Timer _ Single ____ 0 _________,
@@ -951,6 +953,15 @@ Private m_pageLoaded As Boolean
 '     _____ Close _____________________.
 '     (_ E 1+3 ______: ______ + m_closed ___)
 Private m_executeScriptCounter As Long
+Private m_addScriptCounter As Long
+Private m_addScriptPending As Collection
+Private m_lastAddScriptOk As Boolean
+Private m_lastAddScriptError As String
+Private m_jsBridgeScriptId As String
+Private m_cdpCounter As Long
+Private m_cdpPending As Collection
+Private m_lastCdpOk As Boolean
+Private m_lastCdpError As String
 Private m_closed As Boolean
 
 ' --- _9.11c _____ ---
@@ -8004,3 +8015,473 @@ Public Function View_OpenDevToolsWindow() As Long
     View_OpenDevToolsWindow = dcf(m_pView, 51, "View.OpenDevToolsWindow")
 End Function
 
+' ============================================================
+' AddScriptToExecuteOnDocumentCreated / RemoveScript (ICoreWebView2 vtable 27/28)
+' ============================================================
+
+Public Function View_AddScriptToExecuteOnDocumentCreated(ByVal javaScript As String) As Long
+    If m_closed Then
+        View_AddScriptToExecuteOnDocumentCreated = -1
+        Exit Function
+    End If
+    If m_pView = 0 Then
+        View_AddScriptToExecuteOnDocumentCreated = -2
+        Exit Function
+    End If
+
+    m_addScriptCounter = m_addScriptCounter + 1
+    Dim cbId As Long
+    cbId = m_addScriptCounter
+
+    Dim h As ComCallbackHandler
+    Set h = AcquireHandlerFor(HK_AddScriptCompleted, Me)
+    If h Is Nothing Then
+        View_AddScriptToExecuteOnDocumentCreated = -3
+        Exit Function
+    End If
+    h.callbackId = cbId
+
+    Dim pVTableObj As LongPtr
+    pVTableObj = h.Slot + VTABLE_OBJ_OFFSET
+
+    Dim hr As Long
+    hr = dcf(m_pView, 27, "View.AddScriptToExecuteOnDocumentCreated", StrPtr(javaScript), pVTableObj)
+    Set h = Nothing
+
+    If hr <> 0 Then
+        View_AddScriptToExecuteOnDocumentCreated = -4
+        Exit Function
+    End If
+
+    View_AddScriptToExecuteOnDocumentCreated = cbId
+End Function
+
+Public Function View_RemoveScriptToExecuteOnDocumentCreated(ByVal scriptId As String) As Long
+    If m_closed Or m_pView = 0 Then
+        View_RemoveScriptToExecuteOnDocumentCreated = &H80004003
+        Exit Function
+    End If
+    View_RemoveScriptToExecuteOnDocumentCreated = dcf(m_pView, 28, _
+        "View.RemoveScriptToExecuteOnDocumentCreated", StrPtr(scriptId))
+End Function
+
+Public Sub OnAddScriptCompleted( _
+    ByVal callbackId As Long, _
+    ByVal errorCode As Long, _
+    ByVal scriptId As String)
+
+    Dim k As String
+    k = "as" & callbackId
+
+    If Not (m_addScriptPending Is Nothing) Then
+        Dim found As Boolean
+        Dim cur As Variant
+        On Error Resume Next
+        cur = m_addScriptPending(k)
+        found = (Err.Number = 0)
+        Err.Clear
+        On Error GoTo 0
+
+        If found Then
+            If cur(0) = EVAL_DISCARDED Then
+                m_addScriptPending.Remove k
+            Else
+                m_addScriptPending.Remove k
+                m_addScriptPending.Add Array(EVAL_DONE, errorCode, scriptId), k
+            End If
+        End If
+    End If
+
+    RaiseEvent AddScriptCompleted(callbackId, errorCode, scriptId)
+End Sub
+
+Public Function AddScriptSync( _
+    ByVal javaScript As String, _
+    Optional ByVal timeoutSec As Single = 5) As String
+
+    m_lastAddScriptOk = False
+    m_lastAddScriptError = ""
+
+    If m_closed Then
+        m_lastAddScriptError = "closed"
+        Exit Function
+    End If
+    If m_pView = 0 Then
+        m_lastAddScriptError = "no-view"
+        Exit Function
+    End If
+    If m_inCallback > 0 Then
+        m_lastAddScriptError = "in-callback"
+        Exit Function
+    End If
+
+    If timeoutSec <= 0 Then timeoutSec = EVAL_TIMEOUT_DEFAULT
+    If m_addScriptPending Is Nothing Then Set m_addScriptPending = New Collection
+
+    Dim cbId As Long
+    cbId = View_AddScriptToExecuteOnDocumentCreated(javaScript)
+    If cbId <= 0 Then
+        m_lastAddScriptError = "addscript-failed(" & cbId & ")"
+        Exit Function
+    End If
+
+    Dim k As String
+    k = "as" & cbId
+    m_addScriptPending.Add Array(EVAL_WAITING, 0&, ""), k
+
+    Dim t As Single
+    Dim ent As Variant
+    Dim timedOut As Boolean
+    t = Timer
+    Do
+        DoEvents
+        ent = m_addScriptPending(k)
+        If ent(0) = EVAL_DONE Then Exit Do
+        If (Timer - t) > timeoutSec Then
+            timedOut = True
+            m_addScriptPending.Remove k
+            m_addScriptPending.Add Array(EVAL_DISCARDED, 0&, ""), k
+            Exit Do
+        End If
+    Loop
+
+    If timedOut Then
+        m_lastAddScriptError = "timeout(" & timeoutSec & "s)"
+        Exit Function
+    End If
+
+    Dim errCode As Long
+    Dim scriptId As String
+    errCode = ent(1)
+    scriptId = ent(2)
+    m_addScriptPending.Remove k
+
+    If errCode <> 0 Then
+        m_lastAddScriptError = "hresult(&H" & Hex$(errCode) & ")"
+        Exit Function
+    End If
+
+    m_lastAddScriptOk = True
+    AddScriptSync = scriptId
+End Function
+
+Public Property Get LastAddScriptOk() As Boolean
+    LastAddScriptOk = m_lastAddScriptOk
+End Property
+
+Public Property Get LastAddScriptError() As String
+    LastAddScriptError = m_lastAddScriptError
+End Property
+
+' ============================================================
+' Chrome DevTools Protocol (CDP) - CallDevToolsProtocolMethod (ICoreWebView2 vtable 36)
+' ============================================================
+
+Public Function View_CallDevToolsProtocolMethod( _
+    ByVal methodName As String, _
+    Optional ByVal parametersAsJson As String = "{}") As Long
+
+    If m_closed Then
+        View_CallDevToolsProtocolMethod = -1
+        Exit Function
+    End If
+    If m_pView = 0 Then
+        View_CallDevToolsProtocolMethod = -2
+        Exit Function
+    End If
+
+    Dim paramsJson As String
+    paramsJson = Trim$(parametersAsJson)
+    If Len(paramsJson) = 0 Then paramsJson = "{}"
+
+    m_cdpCounter = m_cdpCounter + 1
+    Dim cbId As Long
+    cbId = m_cdpCounter
+
+    Dim h As ComCallbackHandler
+    Set h = AcquireHandlerFor(HK_CallDevToolsProtocolMethodCompleted, Me)
+    If h Is Nothing Then
+        View_CallDevToolsProtocolMethod = -3
+        Exit Function
+    End If
+    h.callbackId = cbId
+
+    Dim pVTableObj As LongPtr
+    pVTableObj = h.Slot + VTABLE_OBJ_OFFSET
+
+    Dim hr As Long
+    hr = dcf(m_pView, 36, "View.CallDevToolsProtocolMethod", _
+             StrPtr(methodName), StrPtr(paramsJson), pVTableObj)
+    Set h = Nothing
+
+    If hr <> 0 Then
+        View_CallDevToolsProtocolMethod = -4
+        Exit Function
+    End If
+
+    View_CallDevToolsProtocolMethod = cbId
+End Function
+
+Public Sub OnDevToolsProtocolCompleted( _
+    ByVal callbackId As Long, _
+    ByVal errorCode As Long, _
+    ByVal resultJson As String)
+
+    Dim k As String
+    k = "cdp" & callbackId
+
+    If Not (m_cdpPending Is Nothing) Then
+        Dim found As Boolean
+        Dim cur As Variant
+        On Error Resume Next
+        cur = m_cdpPending(k)
+        found = (Err.Number = 0)
+        Err.Clear
+        On Error GoTo 0
+
+        If found Then
+            If cur(0) = EVAL_DISCARDED Then
+                m_cdpPending.Remove k
+            Else
+                m_cdpPending.Remove k
+                m_cdpPending.Add Array(EVAL_DONE, errorCode, resultJson), k
+            End If
+        End If
+    End If
+
+    RaiseEvent DevToolsProtocolResult(callbackId, errorCode, resultJson)
+End Sub
+
+Public Function CallCdpSync( _
+    ByVal methodName As String, _
+    Optional ByVal parametersAsJson As String = "{}", _
+    Optional ByVal timeoutSec As Single = 5) As String
+
+    m_lastCdpOk = False
+    m_lastCdpError = ""
+
+    If m_closed Then
+        m_lastCdpError = "closed"
+        Exit Function
+    End If
+    If m_pView = 0 Then
+        m_lastCdpError = "no-view"
+        Exit Function
+    End If
+    If m_inCallback > 0 Then
+        m_lastCdpError = "in-callback"
+        Exit Function
+    End If
+
+    If timeoutSec <= 0 Then timeoutSec = EVAL_TIMEOUT_DEFAULT
+    If m_cdpPending Is Nothing Then Set m_cdpPending = New Collection
+
+    Dim cbId As Long
+    cbId = View_CallDevToolsProtocolMethod(methodName, parametersAsJson)
+    If cbId <= 0 Then
+        m_lastCdpError = "cdp-call-failed(" & cbId & ")"
+        Exit Function
+    End If
+
+    Dim k As String
+    k = "cdp" & cbId
+    m_cdpPending.Add Array(EVAL_WAITING, 0&, ""), k
+
+    Dim t As Single
+    Dim ent As Variant
+    Dim timedOut As Boolean
+    t = Timer
+    Do
+        DoEvents
+        ent = m_cdpPending(k)
+        If ent(0) = EVAL_DONE Then Exit Do
+        If (Timer - t) > timeoutSec Then
+            timedOut = True
+            m_cdpPending.Remove k
+            m_cdpPending.Add Array(EVAL_DISCARDED, 0&, ""), k
+            Exit Do
+        End If
+    Loop
+
+    If timedOut Then
+        m_lastCdpError = "timeout(" & timeoutSec & "s)"
+        Exit Function
+    End If
+
+    Dim errCode As Long
+    Dim resultJson As String
+    errCode = ent(1)
+    resultJson = ent(2)
+    m_cdpPending.Remove k
+
+    If errCode <> 0 Then
+        m_lastCdpError = "hresult(&H" & Hex$(errCode) & ")"
+        Exit Function
+    End If
+
+    m_lastCdpOk = True
+    CallCdpSync = resultJson
+End Function
+
+Public Property Get LastCdpOk() As Boolean
+    LastCdpOk = m_lastCdpOk
+End Property
+
+Public Property Get LastCdpError() As String
+    LastCdpError = m_lastCdpError
+End Property
+
+' ============================================================
+' Auto-Injected Ergonomic JS Bridge (window.<hostObjectName>)
+' ============================================================
+
+Public Function View_InstallJsBridge(Optional ByVal hostObjectName As String = "vba") As String
+    Dim cleanName As String
+    cleanName = Trim$(hostObjectName)
+    If Len(cleanName) = 0 Then cleanName = "vba"
+
+    If Len(m_jsBridgeScriptId) > 0 Then
+        View_RemoveScriptToExecuteOnDocumentCreated m_jsBridgeScriptId
+        m_jsBridgeScriptId = ""
+    End If
+
+    Dim js As String
+    js = BuildJsBridgeBootstrapScript(cleanName)
+    m_jsBridgeScriptId = AddScriptSync(js)
+    View_InstallJsBridge = m_jsBridgeScriptId
+End Function
+
+Private Function BuildJsBridgeBootstrapScript(ByVal hostObjectName As String) As String
+    Dim qName As String
+    qName = """" & Wv2Json.JsonEscape(hostObjectName) & """"
+
+    Dim s As String
+    s = "(function(global){" & vbLf
+    s = s & "'use strict';" & vbLf
+    s = s & "class VbaBridgeError extends Error{" & vbLf
+    s = s & "  constructor(message,options){super(message,options);this.name='VbaBridgeError';" & vbLf
+    s = s & "    if(options&&options.method)this.method=options.method;" & vbLf
+    s = s & "    if(options&&'payload' in options)this.payload=options.payload;}" & vbLf
+    s = s & "}" & vbLf
+    s = s & "function tryParse(val){" & vbLf
+    s = s & "  if(typeof val!=='string')return val;" & vbLf
+    s = s & "  const t=val.trim();" & vbLf
+    s = s & "  if(!t||(t[0]!=='{'&&t[0]!=='['))return val;" & vbLf
+    s = s & "  try{return JSON.parse(t);}catch(_){return val;}" & vbLf
+    s = s & "}" & vbLf
+    s = s & "function unwrap(method,val){" & vbLf
+    s = s & "  const parsed=tryParse(val);" & vbLf
+    s = s & "  if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)&&typeof parsed.error==='string'&&parsed.error.length>0){" & vbLf
+    s = s & "    if(parsed.ok===false||Object.keys(parsed).length===1){" & vbLf
+    s = s & "      throw new VbaBridgeError(parsed.error,{method:method,payload:parsed});" & vbLf
+    s = s & "    }" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  return parsed;" & vbLf
+    s = s & "}" & vbLf
+    s = s & "function createVbaBridge(hostName){" & vbLf
+    s = s & "  hostName=hostName||'vba';" & vbLf
+    s = s & "  const mocks=Object.create(null);" & vbLf
+    s = s & "  let mockPost=null;" & vbLf
+    s = s & "  const msgListeners=new Set();" & vbLf
+    s = s & "  let nativeWired=false;" & vbLf
+    s = s & "  function getWebView(){return global.chrome&&global.chrome.webview||null;}" & vbLf
+    s = s & "  function getAsyncHost(){const w=getWebView();return w&&w.hostObjects?w.hostObjects[hostName]:null;}" & vbLf
+    s = s & "  function getSyncHost(){const w=getWebView();return w&&w.hostObjects&&w.hostObjects.sync?w.hostObjects.sync[hostName]:null;}" & vbLf
+    s = s & "  function isAccess(){return Boolean(getAsyncHost());}" & vbLf
+    s = s & "  function ensureNativeListener(){" & vbLf
+    s = s & "    if(nativeWired)return;" & vbLf
+    s = s & "    const w=getWebView();" & vbLf
+    s = s & "    if(!w||typeof w.addEventListener!=='function')return;" & vbLf
+    s = s & "    nativeWired=true;" & vbLf
+    s = s & "    w.addEventListener('message',function(ev){dispatchIncoming(ev.data,ev);});" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function dispatchIncoming(rawData,rawEvent){" & vbLf
+    s = s & "    const data=tryParse(rawData);" & vbLf
+    s = s & "    for(const fn of Array.from(msgListeners)){try{fn(data,rawEvent);}catch(e){console.error('[vba.onMessage]',e);}}" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function post(payload){" & vbLf
+    s = s & "    const msg=typeof payload==='string'?payload:JSON.stringify(payload);" & vbLf
+    s = s & "    const w=getWebView();" & vbLf
+    s = s & "    if(w&&typeof w.postMessage==='function'){w.postMessage(msg);return;}" & vbLf
+    s = s & "    if(typeof mockPost==='function'){mockPost(tryParse(msg),msg);return;}" & vbLf
+    s = s & "    console.info('['+hostName+'.post mock]',payload);" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function onMessage(fn){" & vbLf
+    s = s & "    ensureNativeListener();" & vbLf
+    s = s & "    msgListeners.add(fn);" & vbLf
+    s = s & "    return function(){msgListeners.delete(fn);};" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function on(eventType,fn){" & vbLf
+    s = s & "    return onMessage(function(data,ev){" & vbLf
+    s = s & "      if(data&&typeof data==='object'&&(data.type===eventType||data.event===eventType)){fn(data,ev);}" & vbLf
+    s = s & "    });" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function once(eventType,fn){" & vbLf
+    s = s & "    const off=on(eventType,function(data,ev){off();fn(data,ev);});" & vbLf
+    s = s & "    return off;" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function mock(handlers){" & vbLf
+    s = s & "    if(!handlers||typeof handlers!=='object')return;" & vbLf
+    s = s & "    for(const k of Object.keys(handlers)){" & vbLf
+    s = s & "      if(k==='$onPost'){mockPost=handlers[k];}else{mocks[k]=handlers[k];}" & vbLf
+    s = s & "    }" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function resetMocks(){for(const k of Object.keys(mocks))delete mocks[k];mockPost=null;}" & vbLf
+    s = s & "  function emit(payload){dispatchIncoming(payload,{data:payload,synthetic:true});}" & vbLf
+    s = s & "  function invokeMock(prop,args,isRaw){" & vbLf
+    s = s & "    if(!(prop in mocks)){" & vbLf
+    s = s & "      throw new VbaBridgeError('Access WebView2 host \"'+hostName+'\" is unavailable. Register a mock via '+hostName+'.mock({ '+prop+': ... }).',{method:prop});" & vbLf
+    s = s & "    }" & vbLf
+    s = s & "    const h=mocks[prop];" & vbLf
+    s = s & "    const res=typeof h==='function'?h.apply(null,args):h;" & vbLf
+    s = s & "    if(isRaw)return typeof res==='string'?res:JSON.stringify(res);" & vbLf
+    s = s & "    return unwrap(prop,res);" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  function makeInvoker(isSync,isRaw,extras){" & vbLf
+    s = s & "    return new Proxy(Object.create(null),{" & vbLf
+    s = s & "      get:function(_,prop){" & vbLf
+    s = s & "        if(typeof prop==='symbol'||prop==='then'||prop==='toJSON'||prop==='valueOf'||prop==='toString')return undefined;" & vbLf
+    s = s & "        if(extras&&Object.prototype.hasOwnProperty.call(extras,prop)){" & vbLf
+    s = s & "          const d=Object.getOwnPropertyDescriptor(extras,prop);" & vbLf
+    s = s & "          return d&&d.get?d.get():extras[prop];" & vbLf
+    s = s & "        }" & vbLf
+    s = s & "        if(isSync){" & vbLf
+    s = s & "          return function(...args){" & vbLf
+    s = s & "            const host=getSyncHost();" & vbLf
+    s = s & "            if(!host)return invokeMock(prop,args,isRaw);" & vbLf
+    s = s & "            let res;" & vbLf
+    s = s & "            try{res=host[prop](...args);}catch(err){throw new VbaBridgeError('VBA sync call '+prop+' failed: '+(err&&err.message||err),{cause:err,method:prop});}" & vbLf
+    s = s & "            return isRaw?res:unwrap(prop,res);" & vbLf
+    s = s & "          };" & vbLf
+    s = s & "        }" & vbLf
+    s = s & "        return async function(...args){" & vbLf
+    s = s & "          const host=getAsyncHost();" & vbLf
+    s = s & "          if(!host){" & vbLf
+    s = s & "            const h=mocks[prop];" & vbLf
+    s = s & "            if(!(prop in mocks))throw new VbaBridgeError('Access WebView2 host \"'+hostName+'\" is unavailable. Register a mock via '+hostName+'.mock({ '+prop+': ... }).',{method:prop});" & vbLf
+    s = s & "            const res=typeof h==='function'?await h(...args):h;" & vbLf
+    s = s & "            if(isRaw)return typeof res==='string'?res:JSON.stringify(res);" & vbLf
+    s = s & "            return unwrap(prop,res);" & vbLf
+    s = s & "          }" & vbLf
+    s = s & "          let res;" & vbLf
+    s = s & "          try{res=await host[prop](...args);}catch(err){throw new VbaBridgeError('VBA call '+prop+' failed: '+(err&&err.message||err),{cause:err,method:prop});}" & vbLf
+    s = s & "          return isRaw?res:unwrap(prop,res);" & vbLf
+    s = s & "        };" & vbLf
+    s = s & "      }" & vbLf
+    s = s & "    });" & vbLf
+    s = s & "  }" & vbLf
+    s = s & "  const syncRaw=makeInvoker(true,true,null);" & vbLf
+    s = s & "  const syncProxy=makeInvoker(true,false,{raw:syncRaw});" & vbLf
+    s = s & "  const asyncRaw=makeInvoker(false,true,null);" & vbLf
+    s = s & "  const extras={raw:asyncRaw,sync:syncProxy,post:post,onMessage:onMessage,on:on,once:once,mock:mock,resetMocks:resetMocks,emit:emit,hostName:hostName,Error:VbaBridgeError};" & vbLf
+    s = s & "  Object.defineProperty(extras,'isAccess',{get:isAccess,enumerable:true});" & vbLf
+    s = s & "  return makeInvoker(false,false,extras);" & vbLf
+    s = s & "}" & vbLf
+    s = s & "global.VbaBridgeError=VbaBridgeError;" & vbLf
+    s = s & "global.__wv2CreateBridge=createVbaBridge;" & vbLf
+    s = s & "const name=" & qName & ";" & vbLf
+    s = s & "if(!global[name]){global[name]=createVbaBridge(name);}" & vbLf
+    s = s & "})(window);"
+
+    BuildJsBridgeBootstrapScript = s
+End Function
